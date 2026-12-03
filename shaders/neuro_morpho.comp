@@ -66,12 +66,13 @@ void main() {
     uint age     = c.flags_role >> 16u;
     uint rnd     = hash32(c.seed_hash ^ (pc.step_idx * 0x9E3779B9u) ^ idx);
 
-    // --- ВЕТКА 1: PULL-BASED НЕЙРОГЕНЕЗ ---
+    // --- ВЕТКА 1: 100% BLIND-BIRTH НЕЙРОГЕНЕЗ (0 хардкода входов!) ---
     if (role == 0u) {
         bool inCorridor = (gp.x >= 5 && gp.x <= 8 && gp.y >= 3 && gp.y <= 12 && gp.z >= 3 && gp.z <= 12);
         bool born = false;
 
-        if (pc.growth_thresh <= 1.0 && inCorridor && ((rnd & 31u) == 0u)) {
+        // Ускоренный прок (1/16) позволяет двум фронтам от X=4 и X=9 быстро сомкнуться в мост
+        if (pc.growth_thresh <= 1.0 && inCorridor && ((rnd & 15u) == 0u)) {
             const ivec3 dirs[6] = ivec3[6](
                 ivec3(-1,0,0), ivec3(1,0,0), ivec3(0,-1,0),
                 ivec3(0,1,0), ivec3(0,0,-1), ivec3(0,0,1)
@@ -99,7 +100,7 @@ void main() {
 
                     uint init_lo = 0u, init_hi = 0u, init_pk = 0u, init_mk = 0u;
                     for (int s = 0; s < 8; ++s) {
-                        int sw = (((rnd >> uint(s)) & 1u) != 0u) ? 22 : -22;
+                        int sw = (((rnd >> uint(s)) & 1u) != 0u) ? 20 : -20;
                         if (s < 4) init_lo = bitfieldInsert(init_lo, uint(sw & 0xFF), s * 8, 8);
                         else       init_hi = bitfieldInsert(init_hi, uint(sw & 0xFF), (s - 4) * 8, 8);
                         uint tq = (sw > 0) ? 1u : 2u;
@@ -107,15 +108,15 @@ void main() {
                         init_mk |= (1u << uint(s));
                     }
 
-                    // Сразу даём паре аксонов прямой взгляд на оба входа (in0 и in1)!
-                    uint initBiasTq = ((rnd & 512u) != 0u) ? 2u : 0u; // часть рождается с ингибиторным порогом
+                    uint initBiasTq = ((rnd & 512u) != 0u) ? 2u : 0u;
                     int  initBiasSh = (initBiasTq == 2u) ? -18 : 0;
 
-                    c.act = 0.0; c.trace = 0.45; c.pred_err = 0.0; c.energy = 0.78;
+                    c.act = 0.0; c.trace = 0.35; c.pred_err = 0.0; c.energy = 0.76;
                     c.w_lat_lo = init_lo; c.w_lat_hi = init_hi;
                     c.w_local_packed = init_pk; c.active_mask = init_mk;
-                    c.axon_dst0 = flatIdx(ivec3(4, 6, 8)); // прямой луч от in0
-                    c.axon_dst1 = flatIdx(ivec3(4, 7, 8)); // прямой луч от in1
+                    // СТРОГО BLIND: только биологический родитель (если он upstream), второй слот пуст!
+                    c.axon_dst0 = ((parentIdx & 15u) < uint(gp.x)) ? parentIdx : 0xFFFFFFFFu;
+                    c.axon_dst1 = 0xFFFFFFFFu;
                     c.morph_x = 0.0; c.morph_y = 0.0; c.morph_z = 0.0;
                     c.flags_role = 1u | (initBiasTq << 2u) | ((uint(initBiasSh) & 0xFFu) << 8u);
                     c.seed_hash = rnd;
@@ -132,7 +133,7 @@ void main() {
         return;
     }
 
-    // --- ВЕТКА 2: 1-TICK ПЛАСТИЧНОСТЬ + ВСТРОЕННЫЙ BIAS + ДЕНДРИТЫ ВЫХОДА ---
+    // --- ВЕТКА 2: ПЛАСТИЧНОСТЬ + BLIND CONE CHEMOTAXIS + RETRACTION + RETROGRADE NGF ---
     if (role == 1u || role == 3u) {
         float pre[8];
         if (role == 3u) {
@@ -160,9 +161,11 @@ void main() {
         uint synCnt = 0u;
         float weightStrength = 0.0;
 
-        // Margin deadband на выходе: уже решённые углы не перетягивают веса!
         float effErr = (role == 3u && abs(c.pred_err) < 0.15) ? 0.0 : c.pred_err;
         bool doLearn = (pc.lr > 0.0 && (pc.step_idx & 15u) == 15u);
+
+        int axSh0 = 0, axSh1 = 0;
+        uint axTq0 = 0u, axTq1 = 0u;
 
         for (int s = 0; s < 8; ++s) {
             int oldW = (s < 4)
@@ -171,10 +174,14 @@ void main() {
             uint oldTq = bitfieldExtract(c.w_local_packed, s * 2, 2);
 
             int nw = doLearn ? updateShadow(oldW, pre[s], effErr, pc.lr, rnd >> uint(s)) : oldW;
+            uint tq = quantizeHysteresis(nw, oldTq);
+
+            if (s == 6) { axSh0 = nw; axTq0 = tq; }
+            if (s == 7) { axSh1 = nw; axTq1 = tq; }
+
             if (s < 4) new_lo = bitfieldInsert(new_lo, uint(nw & 0xFF), s * 8, 8);
             else       new_hi = bitfieldInsert(new_hi, uint(nw & 0xFF), (s - 4) * 8, 8);
 
-            uint tq = quantizeHysteresis(nw, oldTq);
             new_packed = bitfieldInsert(new_packed, tq, s * 2, 2);
             if (tq != 0u) {
                 new_mask |= (1u << uint(s));
@@ -183,30 +190,64 @@ void main() {
             }
         }
 
-        // Обновление встроенного тернарного bias (pre = 1.0)
         int newBiasSh = doLearn ? updateShadow(biasSh, 1.0, effErr, pc.lr, rnd >> 9u) : biasSh;
         uint newBiasTq = quantizeHysteresis(newBiasSh, biasTq);
+
+        // Обрыв висячих аксонов, если цель схлопнулась в O(0)
+        if (c.axon_dst0 < 4096u && (PoolIn[c.axon_dst0].flags_role & 3u) == 0u) c.axon_dst0 = 0xFFFFFFFFu;
+        if (c.axon_dst1 < 4096u && (PoolIn[c.axon_dst1].flags_role & 3u) == 0u) c.axon_dst1 = 0xFFFFFFFFu;
+
+        // Структурная ретракция бесполезных аксонов в Фазе 1 (если вес обнулился и угас)
+        if (pc.growth_thresh <= 1.0 && age > 64u && ((rnd & 15u) == 0u)) {
+            if (c.axon_dst0 < 4096u && axTq0 == 0u && abs(axSh0) < 4) {
+                c.axon_dst0 = 0xFFFFFFFFu;
+                int rw = ((rnd & 256u) != 0u) ? 18 : -18;
+                new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 16, 8);
+            }
+            if (c.axon_dst1 < 4096u && axTq1 == 0u && abs(axSh1) < 4) {
+                c.axon_dst1 = 0xFFFFFFFFu;
+                int rw = ((rnd & 512u) != 0u) ? 18 : -18;
+                new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 24, 8);
+            }
+        }
+
+        // BLIND CONE CHEMOTAXIS: поиск живого активного upstream-узла в пространственном конусе
+        // Никаких зашитых координат входов — только геометрия x∈[gp.x-3..gp.x-1], y±2, z±2!
+        if (pc.growth_thresh <= 1.0 && ((rnd & 3u) == 0u) &&
+            (c.axon_dst0 == 0xFFFFFFFFu || c.axon_dst1 == 0xFFFFFFFFu)) {
+            int minX = max(4, gp.x - 3);
+            int maxX = max(4, gp.x - 1);
+            int spanX = max(1, maxX - minX + 1);
+            int cx = minX + int(rnd % uint(spanX));
+            int dy = int((rnd >> 4u) % 5u) - 2;
+            int dz = int((rnd >> 7u) % 5u) - 2;
+            int cy = clamp(gp.y + dy, 3, 12);
+            int cz = clamp(gp.z + dz, 3, 12);
+            uint cand = flatIdx(ivec3(cx, cy, cz));
+            NeuroMetaCluster cn = PoolIn[cand];
+            if (cand != idx && (cn.flags_role & 3u) != 0u && cn.trace > 0.10) {
+                if (c.axon_dst0 == 0xFFFFFFFFu && cand != c.axon_dst1) {
+                    c.axon_dst0 = cand;
+                    if (axTq0 == 0u) {
+                        int rw = ((rnd & 1024u) != 0u) ? 20 : -20;
+                        new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 16, 8);
+                        new_packed = bitfieldInsert(new_packed, (rw > 0) ? 1u : 2u, 12, 2);
+                    }
+                } else if (c.axon_dst1 == 0xFFFFFFFFu && cand != c.axon_dst0) {
+                    c.axon_dst1 = cand;
+                    if (axTq1 == 0u) {
+                        int rw = ((rnd & 2048u) != 0u) ? 20 : -20;
+                        new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 24, 8);
+                        new_packed = bitfieldInsert(new_packed, (rw > 0) ? 1u : 2u, 14, 2);
+                    }
+                }
+            }
+        }
 
         c.w_lat_lo = new_lo;
         c.w_lat_hi = new_hi;
         c.w_local_packed = new_packed;
         c.active_mask = new_mask;
-
-        // Обрыв висячих аксонов
-        if (c.axon_dst0 < 4096u && (PoolIn[c.axon_dst0].flags_role & 3u) == 0u) c.axon_dst0 = 0xFFFFFFFFu;
-        if (c.axon_dst1 < 4096u && (PoolIn[c.axon_dst1].flags_role & 3u) == 0u) c.axon_dst1 = 0xFFFFFFFFu;
-
-        // Chemotaxis для свободных аксонов (включая выходной слой X=9!)
-        if (pc.growth_thresh <= 1.0 && ((rnd & 7u) == 0u)) {
-            int cx = (role == 3u) ? (6 + int(rnd % 3u)) : (4 + int(rnd % uint(max(1, gp.x - 4))));
-            int cy = (cx == 4) ? (6 + int((rnd >> 4u) & 1u)) : clamp(gp.y + int((rnd >> 4u) & 3u) - 1, 3, 12);
-            int cz = (cx == 4) ? 8 : clamp(gp.z + int((rnd >> 6u) & 3u) - 1, 3, 12);
-            uint cand = flatIdx(ivec3(cx, cy, cz));
-            if (cand != idx && (PoolIn[cand].flags_role & 3u) != 0u) {
-                if (c.axon_dst0 == 0xFFFFFFFFu && cand != c.axon_dst1) c.axon_dst0 = cand;
-                else if (c.axon_dst1 == 0xFFFFFFFFu && cand != c.axon_dst0) c.axon_dst1 = cand;
-            }
-        }
 
         age = min(age + 1u, 65000u);
         c.flags_role = role | (newBiasTq << 2u) | ((uint(newBiasSh) & 0xFFu) << 8u) | (age << 16u);
@@ -216,29 +257,11 @@ void main() {
             atomicAdd(stats.synapse_count, synCnt);
             c.crc32c = hash32(c.w_local_packed ^ c.flags_role ^ idx);
         } else {
-            float corridorDensity = clamp(float(stats.active_count) / 400.0, 0.0, 1.0);
+            float corridorDensity = clamp(float(stats.active_count) / 360.0, 0.0, 1.0);
             float avgStrength = (synCnt > 0u) ? (weightStrength / float(synCnt)) : 0.0;
-            float axonTax = ((c.axon_dst0 < 4096u) ? 0.0015 : 0.0) + ((c.axon_dst1 < 4096u) ? 0.0020 : 0.0);
+            float axonTax = ((c.axon_dst0 < 4096u) ? 0.0012 : 0.0) + ((c.axon_dst1 < 4096u) ? 0.0015 : 0.0);
 
-            // NGF-защита всей дендритной площадки выхода X=8 (y∈[6..9], z∈[7..9])
-            bool feedsOutput = (gp.x == 8 && gp.y >= 6 && gp.y <= 9 && gp.z >= 7 && gp.z <= 9);
-            float ngfBonus = feedsOutput ? 0.016 : 0.0;
+            // Избирательный 1-hot XOR детектор стреляет ~25% времени -> не морим его голодом!
+            float selectivity = clamp(c.trace * 2.5, 0.0, 1.0);
 
-            float baseCost   = 0.005 + 0.016 * corridorDensity + axonTax;
-            float rewardGain = 0.038 * (0.55 * c.trace + 0.45 * avgStrength) * float(synCnt >= 2u) + ngfBonus;
-            c.energy = clamp(c.energy + rewardGain - baseCost, 0.0, 1.0);
-
-            if (age > 96u && (c.energy < pc.prune_thresh || synCnt == 0u)) {
-                atomicAdd(stats.active_count, 0xFFFFFFFFu);
-                atomicAdd(stats.total_pruned, 1u);
-                c.flags_role = 0u; c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
-                c.energy = 0.0; c.active_mask = 0u; c.axon_dst0 = 0xFFFFFFFFu; c.axon_dst1 = 0xFFFFFFFFu;
-            } else {
-                atomicAdd(stats.synapse_count, synCnt);
-                c.crc32c = hash32(c.w_local_packed ^ c.flags_role ^ idx);
-            }
-        }
-    }
-
-    PoolOut[idx] = c;
-}
+            // Координатно-независимый ретроградный

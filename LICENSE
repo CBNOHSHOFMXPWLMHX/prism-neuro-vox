@@ -1,0 +1,2 @@
+# Вариант A (Рекомендую — вирусный Copyleft + Dual-License):
+curl -sL https://www.gnu.org/licenses/agpl-3.0.txt -o LICENSE

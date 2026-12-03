@@ -1,0 +1,344 @@
+#version 450
+
+// 8x8 = 64 threads = ровно 1 Wave64 на Topaz XT (GCN 1.2)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+layout(std430, binding = 0) readonly  buffer BufPool  { NeuroMetaCluster Pool[]; };
+layout(std430, binding = 1) writeonly buffer BufFrame { uint FrameRGBA[]; };
+
+layout(push_constant) uniform RenderPush {
+    vec4 camPos;    // xyz = camera world pos
+    vec4 camRight;  // xyz = right, w = tan(fovY * 0.5)
+    vec4 camUp;     // xyz = up,    w = aspect (W/H)
+    vec4 camFwd;    // xyz = forward
+    uint width;
+    uint height;
+    uint show_grid;
+    uint pad0;
+} pc;
+
+// ~8 KB SRAM LDS на Wave64 -> 7+ одновременных воркгрупп на CU Topaz XT (0 GDDR3 чтений при шейдинге!)
+const uint MAX_TILE_NODES = 64u;
+const uint MAX_TILE_AXONS = 192u;
+
+shared uint s_nodeCnt;
+shared uint s_axonCnt;
+shared vec4 s_nodeWorldRad[MAX_TILE_NODES]; // xyz = world center, w = sphere radius
+shared vec4 s_nodeColGlow[MAX_TILE_NODES];  // rgb = base color,   w = glow intensity
+shared vec4 s_axonAB[MAX_TILE_AXONS];       // xy = screen A (dst), zw = screen B (src)
+shared vec4 s_axonMeta[MAX_TILE_AXONS];     // x = depthA, y = depthB, z = styleCode, w = alpha
+
+uint flatIdx(ivec3 p) {
+    return uint(p.x) + (uint(p.y) << 4u) + (uint(p.z) << 8u);
+}
+
+bool projectPt(vec3 w, out vec2 sp, out float vz) {
+    vec3 v = w - pc.camPos.xyz;
+    vz = dot(v, pc.camFwd.xyz);
+    if (vz <= 0.15) return false;
+    float fovScale = pc.camRight.w;
+    float aspect   = pc.camUp.w;
+    float ndcX = dot(v, pc.camRight.xyz) / vz;
+    float ndcY = dot(v, pc.camUp.xyz)    / vz;
+    sp.x = ((ndcX / (fovScale * aspect)) * 0.5 + 0.5) * float(pc.width);
+    sp.y = (0.5 - (ndcY / fovScale) * 0.5) * float(pc.height);
+    return true;
+}
+
+// Возвращает (расстояние в пикселях, параметр t вдоль отрезка A->B)
+vec2 segDistT(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float len2 = dot(ab, ab);
+    float t = (len2 > 1e-5) ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+    vec2 d = p - (a + ab * t);
+    return vec2(length(d), t);
+}
+
+vec3 decodeAxonColor(float styleCode) {
+    int st = int(styleCode + 0.5);
+    if (st == 1) return vec3(0.05, 0.88, 1.00); // to_in excitatory (+1): Electric Cyan
+    if (st == 2) return vec3(0.22, 0.52, 1.00); // to_in inhibitory (-1): Ice Blue
+    if (st == 3) return vec3(1.00, 0.72, 0.22); // internal excitatory (+1): Warm Gold
+    if (st == 4) return vec3(1.00, 0.22, 0.48); // internal inhibitory (-1): Crimson-Magenta
+    return vec3(0.32, 0.42, 0.58);              // silent/structural (0): Ghost Slate
+}
+
+vec3 shadeBackground(vec2 pix, vec3 ro, vec3 rd, out float bgDepth) {
+    vec2 uv = pix / vec2(float(pc.width), float(pc.height));
+    vec2 dc = (uv - 0.5) * vec2(pc.camUp.w, 1.0);
+    // Глубокий научный тёмно-синий градиент
+    vec3 col = mix(vec3(0.045, 0.068, 0.120), vec3(0.012, 0.018, 0.036), smoothstep(0.0, 0.95, length(dc)));
+    bgDepth = 1e6;
+
+    if (pc.show_grid != 0u && rd.y < -1e-4) {
+        float tF = (2.75 - ro.y) / rd.y;
+        if (tF > 0.0 && tF < 60.0) {
+            vec3 fp = ro + rd * tF;
+            if (fp.x >= 3.0 && fp.x <= 11.0 && fp.z >= 3.0 && fp.z <= 13.0) {
+                vec2 g = abs(fract(fp.xz) - 0.5);
+                float line = 1.0 - smoothstep(0.455, 0.495, max(g.x, g.y));
+                float edgeFade = smoothstep(3.0, 3.6, fp.x) * smoothstep(11.0, 10.4, fp.x)
+                               * smoothstep(3.0, 3.6, fp.z) * smoothstep(13.0, 12.4, fp.z);
+                vec3 gridCol = vec3(0.14, 0.24, 0.42);
+                // Подсвечиваем сенсорную грань X=4 цианом, моторную X=9 изумрудом
+                if (fp.x >= 4.0 && fp.x <= 5.0) gridCol = mix(gridCol, vec3(0.0, 0.70, 0.95), 0.70);
+                if (fp.x >= 9.0 && fp.x <= 10.0) gridCol = mix(gridCol, vec3(0.0, 0.85, 0.52), 0.70);
+                col += gridCol * (0.28 * line + 0.035) * edgeFade;
+            }
+        }
+    }
+    return col;
+}
+
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    uvec2 pixU = gl_GlobalInvocationID.xy;
+    vec2  pix  = vec2(pixU) + vec2(0.5);
+    uint  lid  = gl_LocalInvocationIndex; // 0..63 (1 Wave64)
+
+    vec2 tileMin    = vec2(gl_WorkGroupID.xy * 8u);
+    vec2 tileMax    = tileMin + vec2(8.0);
+    vec2 tileCenter = tileMin + vec2(4.0);
+
+    // 1. Быстрый uniform-отсев тайла по проекции 8 углов коридора X∈[4..10], Y∈[3..13], Z∈[4..12]
+    vec2 bMin = vec2(1e9), bMax = vec2(-1e9);
+    for (int ci = 0; ci < 8; ++ci) {
+        vec3 corner = vec3(
+            ((ci & 1) != 0) ? 10.4 : 3.6,
+            ((ci & 2) != 0) ? 13.4 : 2.6,
+            ((ci & 4) != 0) ? 12.4 : 3.6
+        );
+        vec2 csp; float cvz;
+        if (projectPt(corner, csp, cvz)) {
+            bMin = min(bMin, csp);
+            bMax = max(bMax, csp);
+        }
+    }
+    bool tileInsideBrain = (tileMax.x >= bMin.x - 24.0 && tileMin.x <= bMax.x + 24.0 &&
+                            tileMax.y >= bMin.y - 24.0 && tileMin.y <= bMax.y + 24.0);
+
+    // Вычисляем луч для текущего пикселя
+    float fovScale = pc.camRight.w;
+    float aspect   = pc.camUp.w;
+    float ndcX = (pix.x / float(pc.width)  * 2.0 - 1.0) * aspect * fovScale;
+    float ndcY = (1.0 - pix.y / float(pc.height) * 2.0) * fovScale;
+    vec3 ro = pc.camPos.xyz;
+    vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndcX + pc.camUp.xyz * ndcY);
+
+    if (!tileInsideBrain) {
+        if (pixU.x < pc.width && pixU.y < pc.height) {
+            float bgD;
+            vec3 c = pow(acesToneMap(shadeBackground(pix, ro, rd, bgD)), vec3(1.0 / 2.2));
+            FrameRGBA[pixU.y * pc.width + pixU.x] = packUnorm4x8(vec4(c, 1.0));
+        }
+        return;
+    }
+
+    // 2. Кооперативное заполнение LDS (480 слотов коридора / 64 потока = 7..8 итераций на поток!)
+    if (lid == 0u) {
+        s_nodeCnt = 0u;
+        s_axonCnt = 0u;
+    }
+    barrier();
+
+    float pxPerWorld = (float(pc.height) * 0.5) / fovScale;
+
+    for (uint k = lid; k < 480u; k += 64u) {
+        uint lx = k % 6u;
+        uint ly = (k / 6u) % 10u;
+        uint lz = k / 60u;
+        ivec3 gp = ivec3(4 + int(lx), 3 + int(ly), 4 + int(lz));
+        uint idx = flatIdx(gp);
+
+        NeuroMetaCluster c = Pool[idx];
+        uint role = c.flags_role & 3u;
+        if (role == 0u) continue;
+
+        uint biasTq = bitfieldExtract(c.flags_role, 2, 2);
+        vec3 wPos   = vec3(gp) + vec3(0.5);
+
+        // Цвет, радиус и свечение по роли и гомеостатическому порогу (Octant-1.85 выделен особо!)
+        vec3  baseCol;
+        float wRad;
+        float glow;
+        if (role == 2u) {
+            baseCol = vec3(0.00, 0.96, 1.00); // Sensory Input (X=4): Electric Cyan
+            wRad    = 0.28;
+            glow    = 0.90;
+        } else if (role == 3u) {
+            baseCol = vec3(0.05, 1.00, 0.56); // Motor Output (X=9): Radiant Emerald
+            wRad    = 0.31;
+            glow    = 1.00;
+        } else {
+            float infoBoost = clamp(c.morph_y * 4.5, 0.25, 1.0);
+            if (biasTq == 3u) {
+                baseCol = vec3(1.00, 0.10, 0.55); // Octant-1.85 3D Detector: Deep Neon Magenta
+                wRad    = 0.23;
+                glow    = 0.85 * infoBoost;
+            } else if (biasTq == 2u) {
+                baseCol = vec3(1.00, 0.56, 0.08); // Mid -0.85 Detector: Deep Amber
+                wRad    = 0.17;
+                glow    = 0.35 * infoBoost;
+            } else if (biasTq == 1u) {
+                baseCol = vec3(0.66, 0.28, 1.00); // Positive +0.85: Violet
+                wRad    = 0.16;
+                glow    = 0.30 * infoBoost;
+            } else {
+                baseCol = vec3(0.20, 0.52, 1.00); // Neutral ~0 Relay: Cobalt Blue
+                wRad    = 0.14;
+                glow    = 0.22 * infoBoost;
+            }
+        }
+
+        // Отсев сферы + bloom-ореола относительно 8x8 тайла
+        vec2 sc; float vz;
+        if (projectPt(wPos, sc, vz)) {
+            float radPx = (wRad * 1.40 / vz) * pxPerWorld + 18.0 * glow;
+            vec2 closest = clamp(sc, tileMin, tileMax);
+            if (length(sc - closest) <= radPx) {
+                uint slot = atomicAdd(s_nodeCnt, 1u);
+                if (slot < MAX_TILE_NODES) {
+                    s_nodeWorldRad[slot] = vec4(wPos, wRad);
+                    s_nodeColGlow[slot]  = vec4(baseCol, glow);
+                }
+            }
+
+            // Отсев 2 дальних аксонов (axon_dst0, axon_dst1) в LDS
+            uint dsts[2] = uint[2](c.axon_dst0, c.axon_dst1);
+            for (int a = 0; a < 2; ++a) {
+                uint dst = dsts[a];
+                if (dst >= 4096u) continue;
+                ivec3 dp = ivec3(int(dst & 15u), int((dst >> 4u) & 15u), int((dst >> 8u) & 15u));
+                vec3 wDst = vec3(dp) + vec3(0.5);
+                vec2 sDst; float vzDst;
+                if (!projectPt(wDst, sDst, vzDst)) continue;
+
+                // Быстрая проверка расстояния от центра 8x8 тайла до 2D-отрезка аксона
+                if (segDistT(tileCenter, sDst, sc).x <= 9.5) {
+                    uint tq = bitfieldExtract(c.w_local_packed, (6 + a) * 2, 2);
+                    bool isToIn = (dp.x == 4);
+                    float styleCode = 0.0;
+                    float alpha = 0.08;
+                    if (tq != 0u) {
+                        if (isToIn) {
+                            styleCode = (tq == 1u) ? 1.0 : 2.0;
+                            alpha = 0.52;
+                        } else {
+                            styleCode = (tq == 1u) ? 3.0 : 4.0;
+                            alpha = (role == 3u) ? 0.85 : 0.48;
+                        }
+                    }
+                    uint aslot = atomicAdd(s_axonCnt, 1u);
+                    if (aslot < MAX_TILE_AXONS) {
+                        s_axonAB[aslot]   = vec4(sDst, sc);
+                        s_axonMeta[aslot] = vec4(vzDst, vz, styleCode, alpha);
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (pixU.x >= pc.width || pixU.y >= pc.height) return;
+
+    uint nNodes = min(s_nodeCnt, MAX_TILE_NODES);
+    uint nAxons = min(s_axonCnt, MAX_TILE_AXONS);
+
+    // 3. Пиксельный шейдинг 100% из горячей SRAM LDS!
+    float bgDepth;
+    vec3 col = shadeBackground(pix, ro, rd, bgDepth);
+
+    // 3A. Точное аналитическое 3D Ray-Sphere пересечение по ближайшему узлу + мягкий bloom
+    float hitT = 1e6;
+    int   hitIdx = -1;
+    vec3  haloAccum = vec3(0.0);
+
+    for (uint i = 0u; i < nNodes; ++i) {
+        vec4 nr = s_nodeWorldRad[i];
+        vec4 cg = s_nodeColGlow[i];
+        vec3 oc = ro - nr.xyz;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - nr.w * nr.w;
+        float h = b * b - c;
+
+        if (h >= 0.0) {
+            float t = -b - sqrt(h);
+            if (t > 0.1 && t < hitT) {
+                hitT = t;
+                hitIdx = int(i);
+            }
+        }
+        if (b < 0.0 && cg.w > 0.55) {
+            float d2 = dot(oc, oc) - b * b;
+            float rGlow = nr.w * 1.65;
+            float gTerm = exp(-d2 / (rGlow * rGlow * 0.38));
+            haloAccum += cg.rgb * (0.075 * cg.w * gTerm);
+        }
+    }
+
+    float hitViewZ = 1e6;
+    if (hitIdx >= 0) {
+        vec4 nr = s_nodeWorldRad[hitIdx];
+        vec4 cg = s_nodeColGlow[hitIdx];
+        vec3 hitP = ro + rd * hitT;
+        vec3 N = normalize(hitP - nr.xyz);
+        vec3 V = -rd;
+        hitViewZ = dot(hitP - ro, pc.camFwd.xyz);
+
+        // Трёхточечный студийный свет + Fresnel-контур + горячее ядро для Octant-1.85
+        vec3 L1 = normalize(vec3(-0.45, 0.78, 0.43));
+        vec3 L2 = normalize(vec3( 0.65, 0.25,-0.71));
+        float diff1 = max(dot(N, L1), 0.0);
+        float diff2 = max(dot(N, L2), 0.0);
+        vec3  H1    = normalize(L1 + V);
+        float spec  = pow(max(dot(N, H1), 0.0), 36.0);
+        float rim   = pow(1.0 - max(dot(N, V), 0.0), 2.8);
+
+        vec3 lit = cg.rgb * (0.28 + 0.78 * diff1 + 0.22 * diff2)
+                 + vec3(1.0, 0.96, 0.92) * (0.48 * spec)
+                 + mix(cg.rgb, vec3(1.0), 0.45) * (0.65 * rim + 0.22 * cg.w);
+        // Лёгкий depth-fog для ощущения 3D-глубины слоёв
+        float fog = exp(-max(hitViewZ - 11.0, 0.0) * 0.045);
+        col = mix(col, lit, clamp(fog, 0.35, 1.0));
+    }
+
+    // 3B. 400+ сглаженных дальних аксонов с глубинной окклюзией (прячутся за ближними сферами!)
+    vec3 axonAccum = vec3(0.0);
+    for (uint j = 0u; j < nAxons; ++j) {
+        vec4 ab   = s_axonAB[j];
+        vec4 meta = s_axonMeta[j];
+        vec2 dt   = segDistT(pix, ab.xy, ab.zw);
+        if (dt.x > 3.6) continue;
+
+        float axonZ = mix(meta.x, meta.y, dt.y);
+        if (axonZ > hitViewZ + 0.08) continue; // Скрыт за ближней сферой!
+
+        // Анти-алиасинг ядра нити (~0.95 px) + мягкое свечение (~2.4 px)
+        float core = exp(-(dt.x * dt.x) * 1.15);
+        float soft = exp(-(dt.x * dt.x) * 0.22);
+        // Направленный градиент яркости от входа к синапсу (t: 0 -> 1)
+        float dirBoost = mix(0.65, 1.25, dt.y);
+        vec3 acol = decodeAxonColor(meta.z);
+        axonAccum += acol * (meta.w * dirBoost * (0.75 * core + 0.25 * soft));
+    }
+
+    // Мягкий компрессор и на аксоны, и на ореолы -> 0 выгорания в белый!
+    col += axonAccum / (vec3(1.0) + axonAccum * 0.45);
+    col += haloAccum / (vec3(1.0) + haloAccum * 1.25);
+
+    // ACES Filmic Tonemapping + Gamma 2.2
+    vec3 finalRgb = pow(acesToneMap(col), vec3(1.0 / 2.2));
+    FrameRGBA[pixU.y * pc.width + pixU.x] = packUnorm4x8(vec4(finalRgb, 1.0));
+}

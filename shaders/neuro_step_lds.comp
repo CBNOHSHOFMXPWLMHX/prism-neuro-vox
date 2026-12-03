@@ -1,7 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// 4x4x4 = 64 threads = ровно 1 Wave64 на Topaz XT GCN 1.2
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 struct NeuroMetaCluster {
@@ -25,7 +24,6 @@ layout(push_constant) uniform Push {
     uint  step_idx, max_clusters;
 } pc;
 
-// 768 bytes LDS per Wave64 -> максимальный occupancy на 64 КБ LDS Topaz XT
 shared float s_act[64];
 shared float s_err[64];
 shared uint  s_anyActive;
@@ -34,7 +32,6 @@ uint flatIdx(ivec3 p) {
     return uint(p.x) + (uint(p.y) << 4u) + (uint(p.z) << 8u);
 }
 
-// Zero-Multiply BitNet decode: 01 -> +val, 10 -> -val, 00 -> 0 (0 FP mul!)
 float ternaryAdd(uint packed, int slot, float val) {
     uint code = bitfieldExtract(packed, slot * 2, 2);
     if (code == 1u) return  val;
@@ -76,7 +73,6 @@ void main() {
     if (lid == 0u) s_anyActive = 0u;
     barrier();
 
-    // Hardware v_ballot_b64 Centroid O(0) Wave64 Skip
     uvec4 wb = subgroupBallot(role != 0u);
     if (subgroupElect() && ((wb.x | wb.y | wb.z | wb.w) != 0u)) {
         atomicOr(s_anyActive, 1u);
@@ -98,8 +94,13 @@ void main() {
     }
 
     if (role == 2u) {
-        // Input face at X=4: четные Y -> in0, нечетные Y -> in1
-        float stim = ((gp.y & 1) == 0) ? pc.in0 : pc.in1;
+        // y=6: in0, y=7: in1, y=8: +1.0 tonic bias, y=9: -1.0 tonic bias (breaks odd symmetry!)
+        float stim = 0.0;
+        if      (gp.y == 6) stim = pc.in0;
+        else if (gp.y == 7) stim = pc.in1;
+        else if (gp.y == 8) stim =  1.0;
+        else                stim = -1.0;
+
         c.act = stim;
         c.trace = 0.8 * c.trace + 0.2 * abs(stim);
         c.pred_err = 0.0;
@@ -108,7 +109,6 @@ void main() {
         return;
     }
 
-    // 6-neighbor activations из LDS / halo + 2 long-range axons
     float a0 = readNbrAct(gp, lp, ivec3(-1, 0, 0));
     float a1 = readNbrAct(gp, lp, ivec3( 1, 0, 0));
     float a2 = readNbrAct(gp, lp, ivec3( 0,-1, 0));
@@ -128,13 +128,13 @@ void main() {
     sum += ternaryAdd(c.w_local_packed, 6, ax0);
     sum += ternaryAdd(c.w_local_packed, 7, ax1);
 
-    float new_act = tanh(sum * 0.65);
+    // Gain 0.90 + легкий leak (0.15) сохраняет волну на 6+ хопах без затухания
+    float new_act = 0.15 * c.act + 0.85 * tanh(sum * 0.90);
     if (isnan(new_act) || isinf(new_act)) {
         new_act = 0.0;
         atomicAdd(stats.nan_count, 1u);
     }
 
-    // Local Predictive Error & 3D Morphogen Gradient
     float e0 = readNbrErr(gp, lp, ivec3(-1, 0, 0));
     float e1 = readNbrErr(gp, lp, ivec3( 1, 0, 0));
     float e2 = readNbrErr(gp, lp, ivec3( 0,-1, 0));
@@ -145,12 +145,20 @@ void main() {
     float new_err;
     if (role == 3u) {
         new_err = pc.target_out - new_act;
-        atomicAdd(stats.err_accum_q16, uint(clamp(abs(new_err), 0.0, 4.0) * 65536.0));
-        atomicAdd(stats.err_samples, 1u);
+        // Замеряем ошибку только на устаканившихся тиках 8..15 каждого 16-тикового паттерна
+        if ((pc.step_idx & 15u) >= 8u) {
+            atomicAdd(stats.err_accum_q16, uint(clamp(abs(new_err), 0.0, 4.0) * 65536.0));
+            atomicAdd(stats.err_samples, 1u);
+        }
     } else {
-        // Predictive Coding propagation from downstream (+X) and lateral neighbors
-        float back_err = (e1 * 0.50 + (e0 + e2 + e3 + e4 + e5) * 0.10);
-        new_err = clamp(back_err * (1.0 - new_act * new_act) + 0.05 * (new_act - c.act), -2.0, 2.0);
+        // Гибрид Local Predictive Error + Direct Feedback Alignment (DFA) от выходных узлов
+        float outErr = 0.5 * (PoolIn[flatIdx(ivec3(11, 7, 8))].pred_err +
+                              PoolIn[flatIdx(ivec3(11, 8, 8))].pred_err);
+        float fbSign = ((c.seed_hash & 1u) != 0u) ? 1.0 : -1.0;
+        float back_err = e1 * 0.72 + (e0 + e2 + e3 + e4 + e5) * 0.08;
+        float combined = 0.50 * back_err + 0.50 * (fbSign * outErr);
+        float deriv = max(1.0 - new_act * new_act, 0.12);
+        new_err = clamp(combined * deriv, -2.0, 2.0);
     }
 
     c.morph_x = abs(e1) - abs(e0) + 0.15;
@@ -158,7 +166,7 @@ void main() {
     c.morph_z = abs(e5) - abs(e4);
     c.act = new_act;
     c.pred_err = new_err;
-    c.trace = 0.78 * c.trace + 0.22 * abs(new_act);
+    c.trace = 0.80 * c.trace + 0.20 * abs(new_act);
 
     PoolOut[idx] = c;
 }

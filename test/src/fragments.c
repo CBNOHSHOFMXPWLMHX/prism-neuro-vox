@@ -1,40 +1,36 @@
 agent_env.comp
 
-
-vec4 dynAsteroid(int idx, float t) {
-    if (idx == 0) return vec4(4.4 * cos(t * 0.65),        4.4 * sin(t * 0.65),        3.0 * sin(t * 1.15), 1.30);
-    if (idx == 1) return vec4(6.2 * cos(-t * 0.48 + 2.1), 6.2 * sin(-t * 0.48 + 2.1), 3.4 * cos(t * 0.85), 1.25);
-    if (idx == 2) return vec4(6.0 * sin(t * 0.55 + 0.7),  2.8 * cos(t * 0.42),       -3.3 * sin(t * 0.78), 1.20);
-    return               vec4(2.8 * cos(t * 0.44 + 1.3),  6.0 * sin(t * 0.52 + 1.9),  3.4 * cos(t * 0.95), 1.20);
-}
-
-
-    float dStat = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 5.5 - abs(p.z));
+    // 1. True FPV Angle-Mode Pitch: cmdPitch=0 -> мгновенный горизонт, +/-1 -> +/-52° (0 залипания в потолок!)
+    // 2. Cruise Floor [0.20 .. 0.38]: убивает стоячий штопор Vol3D=5!
+    float turnRate = 0.25 - 0.04 * cmdThr;
+    float nyaw   = yaw + turnRate * cmdYaw;
+    float npitch = 0.90 * cmdPitch;
+    float nv     = 0.29 + 0.09 * cmdThr;
 
 
-    // Horizon-Mode Pitch: cmdPitch=0 -> плавный горизонт, >0 -> набор, <0 -> пикирование (0 залипания в потолок!)
-    float npitch = clamp(0.70 * pitch + 0.35 * cmdPitch, -0.95, 0.95);
+    float penDepth = max(0.50 - nsdf, 0.0); // Гладкий градиент ВНУТРИ коллизии -> SPSA мгновенно отталкивает от потолка/пола!
+    float proxPen  = smoothstep(1.25, 0.50, nsdf);
 
-
-
-
-
-
-
-
-
-
-neuro_step_lds.comp
-
-
-            float dfa = 0.24 * (yA + yB) + 0.24 * (pA + pB) + 0.08 * (tA + tB);
+    return (1.0 - 0.72 * painUrg) * (2.10 * progress + 2.05 * alignDelta + 0.30 * ncos)
+         + (0.15 + 0.85 * painUrg) * (1.85 * clearDelta + 2.00 * loomRelief)
+         - 0.55 * proxPen
+         + 6.50 * hitGoal
+         - 2.40 * crashed
+         - 6.00 * penDepth
+         - 0.14 * (cmdYaw * cmdYaw + cmdPitch * cmdPitch);
 
 
 
 neuro_morpho.comp
 
-            if (pc.prune_thresh > 0.0 && stats.active_count > 215u && age > 96u &&
-                (c.energy < pc.prune_thresh || synCnt == 0u || c.morph_y < 0.006)) {
+        float wScale = (role == 3u) ? 14.0 : 10.0;
+
+
+
+        } else if (!myelinated && (pc.phys_step & 15u) == 15u && age >= 32u) {
+            if      (c.morph_x < 0.16) newBiasSh = clamp(biasSh + 4, -64, 24);
+            else if (c.morph_x > 0.36) newBiasSh = clamp(biasSh - 4, -64, 24);
+        }
 
 
 
@@ -45,16 +41,18 @@ neuro_morpho.comp
 main_deploy.c
 
 
-    if (killed > 0u) {
-        printf(" | Stroke-%u(G=%u,C=%u) -> Healed(G=%u,C=%u,Refill=%u/%u,RecGPU=%.1f ms)",
-               killed, ev_stroke.goals, ev_stroke.collisions,
-               ev_healed.goals, ev_healed.collisions, refilled, killed, ms_s2);
-    }
+        if      (goals >= 3 && cols <= 10 && z_span >= 3.5f) verdict = "3D_ACE_PILOT";
+        else if (goals >= 2 && cols <= 14 && z_span >= 2.5f) verdict = "3D_SLALOM";
+        else if (goals >= 1 && cols <= 15)                   verdict = "3D_NAVIGATOR";
+        else if (z_span < 1.2f)                              verdict = "2D_FLAT_FLYER";
+        else if (vol3d < 120.0f && turn_rad > 14.0f)         verdict = "SPIN_TRAP";
+        else if (cols >= 18)                                 verdict = "WALL_GRINDER";
+        else if (vol3d > 600.0f && cols <= 8)                verdict = "3D_EXPLORER";
 
 
 
 
-
+И в заголовке main() поправь строку на [PRISM-NEURO-VOX v3.2 3D DYNAMIC FLIGHT], чтобы логи не путались
 
 
 

@@ -19,9 +19,9 @@ layout(std430, binding = 2) coherent  buffer BufStats {
 } stats;
 
 layout(push_constant) uniform Push {
-    float in0, in1, target_out, lr;
+    float in0, in1, in2, target_out, lr;
     float growth_thresh, prune_thresh;
-    uint  step_idx, max_clusters;
+    uint  step_idx, max_clusters, pad0;
 } pc;
 
 uint flatIdx(ivec3 p) {
@@ -42,16 +42,30 @@ uint quantizeHysteresis(int shadowW, uint prevTq) {
     return 0u;
 }
 
-// Unbiased Stochastic Rounding для int8 shadow-весов -> 0 квантового смещения по 4 паттернам!
-int updateShadowStoch(int w, float preAct, float postErr, float lr, uint rnd) {
-    float raw = lr * preAct * postErr * 22.0;
+// 4-состояний гистерезис порога: 1 (+0.85), 0 (0.0), 2 (-0.85), 3 (-1.85 3D-октант)
+uint quantizeBias4(int sh, uint prevTq) {
+    if (prevTq == 1u) return (sh <=   6) ? 0u : 1u;
+    if (prevTq == 3u) return (sh >= -34) ? 2u : 3u;
+    if (prevTq == 2u) {
+        if (sh <= -44) return 3u;
+        if (sh >=  -6) return 0u;
+        return 2u;
+    }
+    if (sh >=  14) return 1u;
+    if (sh <= -44) return 3u;
+    if (sh <= -14) return 2u;
+    return 0u;
+}
+
+int updateShadowStoch(int w, float preAct, float postErr, float lr, float scale, uint rnd) {
+    float raw = lr * preAct * postErr * scale;
     float ax = abs(raw);
     int fl = int(floor(ax));
     float u = float(rnd & 255u) * (1.0 / 256.0);
-    int mag = min(fl + ((u < (ax - float(fl))) ? 1 : 0), 5);
+    int mag = min(fl + ((u < (ax - float(fl))) ? 1 : 0), 6);
     int delta = (raw >= 0.0) ? mag : -mag;
     int nw = w + delta;
-    if ((rnd & 63u) == 0u && lr > 0.08) {
+    if ((rnd & 127u) == 0u && lr > 0.08) {
         if (nw > 0) nw -= 1;
         else if (nw < 0) nw += 1;
     }
@@ -68,9 +82,9 @@ void main() {
     uint age     = c.flags_role >> 16u;
     uint rnd     = hash32(c.seed_hash ^ (pc.step_idx * 0x9E3779B9u) ^ idx);
 
-    // --- ВЕТКА 1: 100% BLIND-BIRTH НЕЙРОГЕНЕЗ (0 хардкода входов!) ---
+    // --- ВЕТКА 1: 100% BLIND-BIRTH НЕЙРОГЕНЕЗ (коридор X∈[5..8], Y∈[3..12], Z∈[4..11] = 320 слотов) ---
     if (role == 0u) {
-        bool inCorridor = (gp.x >= 5 && gp.x <= 8 && gp.y >= 4 && gp.y <= 11 && gp.z >= 5 && gp.z <= 11);
+        bool inCorridor = (gp.x >= 5 && gp.x <= 8 && gp.y >= 3 && gp.y <= 12 && gp.z >= 4 && gp.z <= 11);
         bool born = false;
 
         if (pc.growth_thresh <= 1.0 && inCorridor && ((rnd & 15u) == 0u)) {
@@ -84,7 +98,7 @@ void main() {
                 ivec3 np = gp + dirs[i];
                 NeuroMetaCluster n = PoolIn[flatIdx(np)];
                 uint nr = n.flags_role & 3u;
-                if (nr != 0u && n.energy >= pc.growth_thresh && (abs(n.pred_err) > 0.08 || nr == 2u)) {
+                if (nr != 0u && n.energy >= pc.growth_thresh && (abs(n.pred_err) > 0.06 || nr == 2u)) {
                     float sig = n.energy * (abs(n.pred_err) + 0.15);
                     if (sig > bestSignal) {
                         bestSignal = sig;
@@ -101,7 +115,7 @@ void main() {
 
                     uint init_lo = 0u, init_hi = 0u, init_pk = 0u, init_mk = 0u;
                     for (int s = 0; s < 8; ++s) {
-                        // Часть весов рождается 0, часть ±20 -> естественное разнообразие детекторов
+                        // 75% стартуют активными (±22), 25% нулём -> живое разнообразие 2- и 3-входовых гейтов
                         uint r2 = (rnd >> uint(s * 2)) & 3u;
                         int sw = (r2 == 0u) ? 0 : ((r2 == 1u) ? 22 : -22);
                         if (s < 4) init_lo = bitfieldInsert(init_lo, uint(sw & 0xFF), s * 8, 8);
@@ -111,18 +125,19 @@ void main() {
                         if (tq != 0u) init_mk |= (1u << uint(s));
                     }
 
-                    // 50% рождается с ингибиторным порогом (-0.85 -> чистые детекторы углов XOR!)
-                    uint initBiasTq = ((rnd & 65536u) != 0u) ? 2u : 0u;
-                    int  initBiasSh = (initBiasTq == 2u) ? -22 : 0;
+                    // Биологическое разнообразие порогов: 50% октант (-1.85), 25% угол (-0.85), 25% нейтраль (0)
+                    uint bRoll = (rnd >> 16u) & 3u;
+                    uint initBiasTq = (bRoll >= 2u) ? 3u : ((bRoll == 1u) ? 2u : 0u);
+                    int  initBiasSh = (initBiasTq == 3u) ? -54 : ((initBiasTq == 2u) ? -22 : 0);
 
-                    c.act = 0.0; c.trace = 0.30; c.pred_err = 0.0; c.energy = 0.80;
+                    c.act = 0.0; c.trace = 0.25; c.pred_err = 0.0; c.energy = 0.82;
                     c.w_lat_lo = init_lo; c.w_lat_hi = init_hi;
                     c.w_local_packed = init_pk; c.active_mask = init_mk;
-                    // СТРОГО BLIND: только родитель если он upstream, второй аксон пуст!
+                    // СТРОГО BLIND: только биологический родитель (если upstream), второй аксон пуст!
                     c.axon_dst0 = ((parentIdx & 15u) < uint(gp.x)) ? parentIdx : 0xFFFFFFFFu;
                     c.axon_dst1 = 0xFFFFFFFFu;
                     c.morph_x = 0.0;
-                    c.morph_y = 0.20; // стартовая фора на 2 эпохи, чтобы успеть доказать информативность
+                    c.morph_y = 0.16; // стартовая фора на 2 эпохи по 8 паттернов
                     c.morph_z = 0.0;
                     c.flags_role = 1u | (initBiasTq << 2u) | ((uint(initBiasSh) & 0xFFu) << 8u);
                     c.seed_hash = rnd;
@@ -139,7 +154,7 @@ void main() {
         return;
     }
 
-    // --- ВЕТКА 2: STOCHASTIC PLASTICITY + VARIANCE CHEMOTAXIS + INFO-GATED PRUNING ---
+    // --- ВЕТКА 2: STOCHASTIC PLASTICITY + BLIND VARIANCE CHEMOTAXIS + OCTANT-SAFE PRUNING ---
     if (role == 1u || role == 3u) {
         const ivec3 UP_DIRS[6] = ivec3[6](
             ivec3(-1,  0,  0), ivec3(-1, -1,  0), ivec3(-1,  1,  0),
@@ -158,8 +173,8 @@ void main() {
         uint synCnt = 0u;
         float weightStrength = 0.0;
 
-        // В Фазе 2 (growth_thresh > 1.0) релеи учатся мягче, давая выходам X=9 точно консолидироваться!
-        float effLr = (role == 3u) ? pc.lr : ((pc.growth_thresh > 1.0) ? (pc.lr * 0.25) : (pc.lr * 0.65));
+        float effLr = (role == 3u) ? pc.lr : ((pc.growth_thresh > 1.0) ? (pc.lr * 0.22) : (pc.lr * 0.65));
+        float wScale = (role == 3u) ? 26.0 : 20.0;
         float effErr = (role == 3u && abs(c.pred_err) < 0.12) ? 0.0 : c.pred_err;
         bool doLearn = (effLr > 0.0 && (pc.step_idx & 15u) == 15u);
 
@@ -172,7 +187,7 @@ void main() {
                 : bitfieldExtract(int(c.w_lat_hi), (s - 4) * 8, 8);
             uint oldTq = bitfieldExtract(c.w_local_packed, s * 2, 2);
 
-            int nw = doLearn ? updateShadowStoch(oldW, pre[s], effErr, effLr, hash32(rnd + uint(s) * 97u)) : oldW;
+            int nw = doLearn ? updateShadowStoch(oldW, pre[s], effErr, effLr, wScale, hash32(rnd + uint(s) * 97u)) : oldW;
             uint tq = quantizeHysteresis(nw, oldTq);
 
             if (s == 6) { axSh0 = nw; axTq0 = tq; }
@@ -189,24 +204,23 @@ void main() {
             }
         }
 
-        int newBiasSh = doLearn ? updateShadowStoch(biasSh, 1.0, effErr, effLr, hash32(rnd + 777u)) : biasSh;
-        uint newBiasTq = quantizeHysteresis(newBiasSh, biasTq);
+        int newBiasSh = doLearn ? updateShadowStoch(biasSh, 1.0, effErr, effLr * 0.65, wScale, hash32(rnd + 777u)) : biasSh;
+        uint newBiasTq = quantizeBias4(newBiasSh, biasTq);
 
-        // Обрыв висячих аксонов
         if (c.axon_dst0 < 4096u && (PoolIn[c.axon_dst0].flags_role & 3u) == 0u) c.axon_dst0 = 0xFFFFFFFFu;
         if (c.axon_dst1 < 4096u && (PoolIn[c.axon_dst1].flags_role & 3u) == 0u) c.axon_dst1 = 0xFFFFFFFFu;
 
-        // Ретракция мёртвых или низко-информативных аксонов в Фазе 1
-        if (pc.growth_thresh <= 1.0 && age > 96u && ((rnd & 15u) == 0u)) {
-            if (c.axon_dst0 < 4096u && ((axTq0 == 0u && abs(axSh0) < 5) || PoolIn[c.axon_dst0].morph_y < 0.04)) {
+        // Ретракция мёртвых/константных аксонов в Фазе 1 (порог снижен под 1-of-8 октанты)
+        if (pc.growth_thresh <= 1.0 && age > 192u && ((rnd & 15u) == 0u)) {
+            if (c.axon_dst0 < 4096u && ((axTq0 == 0u && abs(axSh0) < 5) || PoolIn[c.axon_dst0].morph_y < 0.025)) {
                 c.axon_dst0 = 0xFFFFFFFFu;
             }
-            if (c.axon_dst1 < 4096u && ((axTq1 == 0u && abs(axSh1) < 5) || PoolIn[c.axon_dst1].morph_y < 0.04)) {
+            if (c.axon_dst1 < 4096u && ((axTq1 == 0u && abs(axSh1) < 5) || PoolIn[c.axon_dst1].morph_y < 0.025)) {
                 c.axon_dst1 = 0xFFFFFFFFu;
             }
         }
 
-        // BLIND VARIANCE CHEMOTAXIS: цепляемся ТОЛЬКО к живым вариативным узлам (morph_y > 0.08)!
+        // BLIND VARIANCE CHEMOTAXIS: конус x∈[gp.x-3..gp.x-1], y±2, z±2 (0 хардкода входов!)
         if (pc.growth_thresh <= 1.0 && ((rnd & 3u) == 0u) &&
             (c.axon_dst0 == 0xFFFFFFFFu || c.axon_dst1 == 0xFFFFFFFFu)) {
             int minX = max(4, gp.x - 3);
@@ -215,19 +229,19 @@ void main() {
             int cx = minX + int(rnd % uint(spanX));
             int dy = int((rnd >> 4u) % 5u) - 2;
             int dz = int((rnd >> 7u) % 5u) - 2;
-            int cy = clamp(gp.y + dy, 4, 11);
-            int cz = clamp(gp.z + dz, 5, 11);
+            int cy = clamp(gp.y + dy, 3, 12);
+            int cz = clamp(gp.z + dz, 4, 11);
             uint cand = flatIdx(ivec3(cx, cy, cz));
             NeuroMetaCluster cn = PoolIn[cand];
-            if (cand != idx && (cn.flags_role & 3u) != 0u && cn.morph_y > 0.08) {
+            if (cand != idx && (cn.flags_role & 3u) != 0u && cn.morph_y > 0.05) {
                 if (c.axon_dst0 == 0xFFFFFFFFu && cand != c.axon_dst1) {
                     c.axon_dst0 = cand;
-                    int rw = ((rnd & 1024u) != 0u) ? 20 : -20;
+                    int rw = ((rnd & 1024u) != 0u) ? 22 : -22;
                     new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 16, 8);
                     new_packed = bitfieldInsert(new_packed, (rw > 0) ? 1u : 2u, 12, 2);
                 } else if (c.axon_dst1 == 0xFFFFFFFFu && cand != c.axon_dst0) {
                     c.axon_dst1 = cand;
-                    int rw = ((rnd & 2048u) != 0u) ? 20 : -20;
+                    int rw = ((rnd & 2048u) != 0u) ? 22 : -22;
                     new_hi = bitfieldInsert(new_hi, uint(rw & 0xFF), 24, 8);
                     new_packed = bitfieldInsert(new_packed, (rw > 0) ? 1u : 2u, 14, 2);
                 }
@@ -247,14 +261,12 @@ void main() {
             atomicAdd(stats.synapse_count, synCnt);
             c.crc32c = hash32(c.w_local_packed ^ c.flags_role ^ idx);
         } else {
-            // Информационный метаболизм: константные/мёртвые узлы (morph_y -> 0) вымирают,
-            // а избирательные детекторы XOR (morph_y ~ 0.25..0.40) процветают!
-            float corridorDensity = clamp(float(stats.active_count) / 224.0, 0.0, 1.0);
-            float infoScore   = clamp(c.morph_y * 3.5, 0.0, 1.0);
+            float corridorDensity = clamp(float(stats.active_count) / 320.0, 0.0, 1.0);
+            // 1-of-8 октант имеет morph_y ~ 0.16..0.20 -> умножаем на 5.0 для полного кредита!
+            float infoScore   = clamp(c.morph_y * 5.0, 0.0, 1.0);
             float avgStrength = (synCnt > 0u) ? (weightStrength / float(synCnt)) : 0.0;
-            float axonTax = ((c.axon_dst0 < 4096u) ? 0.0010 : 0.0) + ((c.axon_dst1 < 4096u) ? 0.0012 : 0.0);
+            float axonTax = ((c.axon_dst0 < 4096u) ? 0.0008 : 0.0) + ((c.axon_dst1 < 4096u) ? 0.0010 : 0.0);
 
-            // Ретроградный NGF без хардкода координат
             NeuroMetaCluster dn = PoolIn[flatIdx(gp + ivec3(1, 0, 0))];
             uint dnRole = dn.flags_role & 3u;
             float trophicBonus = 0.0;
@@ -263,11 +275,12 @@ void main() {
                 else if (dnRole == 1u && dn.energy > 0.55) trophicBonus = 0.004;
             }
 
-            float baseCost   = 0.004 + 0.011 * corridorDensity + axonTax;
-            float rewardGain = 0.025 * (0.70 * infoScore + 0.30 * avgStrength) * float(synCnt >= 1u) + trophicBonus;
+            float baseCost   = 0.0035 + 0.0105 * corridorDensity + axonTax;
+            float rewardGain = 0.024 * (0.72 * infoScore + 0.28 * avgStrength) * float(synCnt >= 1u) + trophicBonus;
             c.energy = clamp(c.energy + rewardGain - baseCost, 0.0, 1.0);
 
-            if (age > 128u && (c.energy < pc.prune_thresh || synCnt == 0u || c.morph_y < 0.02)) {
+            // Даём новорождённому ровно 2 полные 8-паттерновые эпохи (256 тиков) на доказательство пользы
+            if (age > 256u && (c.energy < pc.prune_thresh || synCnt == 0u || c.morph_y < 0.012)) {
                 atomicAdd(stats.active_count, 0xFFFFFFFFu);
                 atomicAdd(stats.total_pruned, 1u);
                 c.flags_role = 0u; c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;

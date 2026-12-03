@@ -1,873 +1,301 @@
-#include <vulkan/vulkan.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <string.h>
-#include <math.h>
-#include "neuro_vox.h"
+#version 450
 
-#ifndef SHADER_DIR
-#define SHADER_DIR "build"
-#endif
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
-#define RENDER_W 1920u
-#define RENDER_H 1080u
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
 
-#define VK_CHECK(x) do { VkResult vk_err_ = (x); if (vk_err_ != VK_SUCCESS) { \
-    fprintf(stderr, "[FATAL] Vulkan err %d at line %d\n", vk_err_, __LINE__); exit(1); } } while (0)
+layout(std430, binding = 0) readonly buffer BufPool { NeuroMetaCluster Pool[]; };
+layout(std430, binding = 1) coherent buffer BufAgent {
+    float px, py, heading, speed;
+    float goal_x, goal_y, prev_dist, prev_min_sdf;
+    float prev_cos_goal, baseline_r, last_r, last_td;
+    float eps_steer, eps_thr, err_steer, err_thr;
+    float cur_sens[6];
+    float next_sens[6];
+    float next_px, next_py, next_heading, next_speed;
+    uint  goals_hit, collisions, steps_done, rng_state;
+    uint  traj_count, episode_step, eval_mode, pad0;
+    float reward_accum, dist_accum, min_sdf_accum, pad1;
+} ag;
+layout(std430, binding = 2) writeonly buffer BufTraj { vec4 Traj[]; };
 
-typedef struct {
-    uint32_t goals;
-    uint32_t collisions;
-    double   avg_reward;
-    double   avg_sdf;
-} ArenaEval;
+layout(push_constant) uniform Push {
+    uint  phase;
+    uint  phys_step;
+    float eps_scale;
+    uint  eval_mode;
+    float start_x;
+    float start_y;
+    float start_h;
+    uint  ep_id;
+} pc;
 
-typedef struct {
-    float    camPos[4];
-    float    camRight[4];
-    float    camUp[4];
-    float    camFwd[4];
-    uint32_t width;
-    uint32_t height;
-    uint32_t show_grid;
-    uint32_t pad0;
-} RenderPush;
+const vec3 PILLARS[6] = vec3[6](
+    vec3( 0.0,  0.0, 1.75),
+    vec3(-4.5, -3.5, 1.55),
+    vec3( 4.5,  3.5, 1.55),
+    vec3(-4.2,  4.2, 1.45),
+    vec3( 4.2, -4.2, 1.45),
+    vec3( 0.0, -6.2, 1.20)
+);
 
-typedef struct {
-    VkDevice         dev;
-    VkQueue          queue;
-    VkCommandBuffer  cmd;
-    VkQueryPool      qpool;
-    VkPipeline       pipeStep, pipeMorph, pipeEnv;
-    VkPipelineLayout plBrain, plEnv;
-    VkDescriptorSet  dsBrain[2], dsEnv;
-    VkBuffer         bufA, bufB, bufBackup, bufStats, bufAgent, bufTraj, bufStage;
-    NeuroStats      *st;
-    AgentState      *ag;
-    float           *traj;
-    void            *pStage;
-    VkDeviceSize     poolSz;
-    double           tsPeriodNs;
-    uint32_t         max_clusters;
-} VkCtx;
+const vec2 GOAL_SPOTS[8] = vec2[8](
+    vec2( 7.2,  7.2), vec2(-7.2, -7.2), vec2(-7.2,  7.2), vec2( 7.2, -7.2),
+    vec2( 0.0,  6.8), vec2( 7.6,  0.0), vec2(-7.6,  0.0), vec2( 3.2, -7.6)
+);
 
-static uint32_t flat_idx(uint32_t x, uint32_t y, uint32_t z) { return x + (y << 4u) + (z << 8u); }
-
-static uint32_t find_mem(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags req) {
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
-    fprintf(stderr, "[FATAL] No matching Vulkan memory type!\n");
-    exit(1);
+uint flatIdx(ivec3 p) {
+    return uint(p.x) + (uint(p.y) << 4u) + (uint(p.z) << 8u);
 }
 
-static void create_buf(VkDevice dev, VkPhysicalDevice pd, VkDeviceSize sz,
-                       VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
-                       VkBuffer *buf, VkDeviceMemory *mem) {
-    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .usage = usage };
-    VK_CHECK(vkCreateBuffer(dev, &bi, NULL, buf));
-    VkMemoryRequirements mr;
-    vkGetBufferMemoryRequirements(dev, *buf, &mr);
-    VkMemoryAllocateInfo ai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size,
-        .memoryTypeIndex = find_mem(pd, mr.memoryTypeBits, props)
-    };
-    VK_CHECK(vkAllocateMemory(dev, &ai, NULL, mem));
-    VK_CHECK(vkBindBufferMemory(dev, *buf, *mem, 0));
+uint nextRng(inout uint s) {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
 }
 
-static VkShaderModule load_spv(VkDevice dev, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[FATAL] Cannot open %s\n", path); exit(1); }
-    fseek(f, 0, SEEK_END); long len = ftell(f); rewind(f);
-    uint32_t *code = (uint32_t *)malloc((size_t)len);
-    if (fread(code, 1, (size_t)len, f) != (size_t)len) { fprintf(stderr, "[FATAL] Read %s\n", path); exit(1); }
-    fclose(f);
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)len, .pCode = code };
-    VkShaderModule mod;
-    VK_CHECK(vkCreateShaderModule(dev, &ci, NULL, &mod));
-    free(code);
-    return mod;
+float randSym(inout uint s) {
+    return float(nextRng(s) & 0xFFFFu) * (2.0 / 65535.0) - 1.0;
 }
 
-// --- Zero-Dep C11 RGB24 PNG Writer ---
-static void put_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >>  8); p[3] = (uint8_t)(v);
+float arenaSdf(vec2 p) {
+    float d = min(10.0 - abs(p.x), 10.0 - abs(p.y));
+    for (int i = 0; i < 6; ++i) {
+        d = min(d, length(p - PILLARS[i].xy) - PILLARS[i].z);
+    }
+    return d;
 }
 
-static uint32_t png_crc32_chunk(const char type[4], const uint8_t *data, size_t len) {
-    static uint32_t tbl[256];
-    static int init = 0;
-    if (!init) {
-        for (uint32_t i = 0; i < 256u; ++i) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            tbl[i] = c;
+vec2 sdfGrad(vec2 p) {
+    const float e = 0.05;
+    vec2 g = vec2(
+        arenaSdf(p + vec2(e, 0.0)) - arenaSdf(p - vec2(e, 0.0)),
+        arenaSdf(p + vec2(0.0, e)) - arenaSdf(p - vec2(0.0, e))
+    );
+    float l = length(g);
+    return (l > 1e-5) ? (g / l) : vec2(1.0, 0.0);
+}
+
+float castLidar(vec2 ro, float ang) {
+    vec2 rd = vec2(cos(ang), sin(ang));
+    float t = 0.45;
+    for (int i = 0; i < 16; ++i) {
+        float d = arenaSdf(ro + rd * t);
+        if (d < 0.06) break;
+        t += d;
+        if (t >= 6.5) { t = 6.5; break; }
+    }
+    return clamp((t / 6.5) * 2.0 - 1.0, -1.0, 1.0);
+}
+
+void computeSensors(vec2 p, float h, vec2 g, out float s[6]) {
+    float lL = castLidar(p, h + 0.65);
+    float lC = castLidar(p, h);
+    float lR = castLidar(p, h - 0.65);
+    vec2 toG = g - p;
+    float rel = atan(toG.y, toG.x) - h;
+
+    s[0] = lL;
+    s[1] = lC;
+    s[2] = lR;
+    s[3] = sin(rel);
+    s[4] = cos(rel);
+    s[5] = clamp(lL - lR, -1.0, 1.0);
+}
+
+vec2 pickGoal(vec2 p, inout uint rng) {
+    uint start = nextRng(rng) & 7u;
+    for (uint k = 0u; k < 8u; ++k) {
+        vec2 cand = GOAL_SPOTS[(start + k) & 7u];
+        if (length(cand - p) > 6.5) return cand;
+    }
+    return GOAL_SPOTS[start];
+}
+
+// Чистая скалярная физическая награда R(s, a) — общая для реального мира и мозжечковой пробы
+float evalStepReward(vec2 p, float h, vec2 g,
+                     float prevDist, float prevSdf, float prevCos, float prevLC,
+                     float steer, float thr) {
+    float nh = h + 0.24 * steer;
+    float nv = 0.24 + 0.14 * thr; // [0.10 .. 0.38]
+    vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
+    float nsdf = arenaSdf(np);
+    float crashed = (nsdf < 0.48) ? 1.0 : 0.0;
+
+    float ndist = length(g - np);
+    vec2  toG   = g - np;
+    float ncos  = cos(atan(toG.y, toG.x) - nh);
+    float newLC = castLidar(np, nh);
+    float hitGoal = (ndist < 1.35) ? 1.0 : 0.0;
+
+    // Нелинейное переключение: когда столб близко — приоритет оптического потока лидара, когда чисто — курс на маяк!
+    float loomUrg = smoothstep(0.25, -0.55, prevLC);
+    float sdfUrg  = smoothstep(1.65,  0.55, prevSdf);
+    float painUrg = max(loomUrg, sdfUrg);
+
+    float progress   = clamp((prevDist - ndist) / 0.38, -1.0, 1.0);
+    float alignDelta = clamp((ncos - prevCos) * 4.0, -1.0, 1.0);
+    float clearDelta = clamp((nsdf - prevSdf) * 3.0, -1.0, 1.0);
+    float loomRelief = clamp((newLC - prevLC) * 2.5, -1.0, 1.0);
+
+    return (1.0 - 0.72 * painUrg) * (1.80 * progress + 1.65 * alignDelta)
+         + (0.15 + 0.85 * painUrg) * (1.65 * clearDelta + 1.90 * loomRelief)
+         + 5.00 * hitGoal
+         - 2.60 * crashed
+         - 0.12 * steer * steer;
+}
+
+void main() {
+    uint rng = ag.rng_state;
+
+    // --- PHASE 0: СБРОС ЭПИЗОДА ---
+    if (pc.phase == 0u) {
+        vec2 p = vec2(pc.start_x, pc.start_y);
+        float h = pc.start_h;
+        vec2 g = pickGoal(p, rng);
+
+        ag.px = p.x; ag.py = p.y; ag.heading = h; ag.speed = 0.24;
+        ag.goal_x = g.x; ag.goal_y = g.y;
+        ag.prev_dist = length(g - p);
+        ag.prev_min_sdf = arenaSdf(p);
+        vec2 toG = g - p;
+        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - h);
+        ag.err_steer = 0.0; ag.err_thr = 0.0;
+        ag.eps_steer = 0.0; ag.eps_thr = 0.0;
+        ag.episode_step = 0u;
+        ag.eval_mode = pc.eval_mode;
+
+        float s[6];
+        computeSensors(p, h, g, s);
+        for (int i = 0; i < 6; ++i) {
+            ag.cur_sens[i] = s[i];
+            ag.next_sens[i] = s[i];
         }
-        init = 1;
+        ag.rng_state = rng;
+        return;
     }
-    uint32_t c = 0xFFFFFFFFu;
-    for (int i = 0; i < 4; ++i) c = tbl[(c ^ (uint8_t)type[i]) & 0xFFu] ^ (c >> 8);
-    for (size_t i = 0; i < len; ++i) c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
 
-static uint32_t adler32_raw(const uint8_t *data, size_t len) {
-    uint32_t s1 = 1u, s2 = 0u;
-    for (size_t i = 0; i < len; ++i) {
-        s1 += data[i]; if (s1 >= 65521u) s1 -= 65521u;
-        s2 += s1;      if (s2 >= 65521u) s2 -= 65521u;
-    }
-    return (s2 << 16) | s1;
-}
+    // --- PHASE 1: ФИЗИКА + CEREBELLAR CAUSAL ADVANTAGE (ZERO STATE CONFOUNDING!) ---
+    if (pc.phase == 1u) {
+        vec2  p = vec2(ag.px, ag.py);
+        vec2  g = vec2(ag.goal_x, ag.goal_y);
+        float h = ag.heading;
+        float prevLC = ag.cur_sens[1];
 
-static void write_png_chunk(FILE *f, const char type[4], const uint8_t *data, uint32_t len) {
-    uint8_t hdr[8], crcb[4];
-    put_be32(hdr, len);
-    memcpy(hdr + 4, type, 4);
-    fwrite(hdr, 1, 8, f);
-    if (len > 0u) fwrite(data, 1, len, f);
-    put_be32(crcb, png_crc32_chunk(type, data, len));
-    fwrite(crcb, 1, 4, f);
-}
+        float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
+        float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
 
-static int write_png_rgb24(const char *path, const uint32_t *rgba, uint32_t w, uint32_t h) {
-    FILE *f = fopen(path, "wb");
-    if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path); return 0; }
-
-    size_t row_bytes = 1u + (size_t)w * 3u;
-    size_t raw_len   = (size_t)h * row_bytes;
-    uint8_t *raw = (uint8_t *)malloc(raw_len);
-    if (!raw) { fclose(f); return 0; }
-
-    for (uint32_t y = 0; y < h; ++y) {
-        uint8_t *row = raw + (size_t)y * row_bytes;
-        row[0] = 0u;
-        const uint32_t *src = rgba + (size_t)y * w;
-        for (uint32_t x = 0; x < w; ++x) {
-            uint32_t p = src[x];
-            row[1u + x * 3u + 0u] = (uint8_t)(p & 0xFFu);
-            row[1u + x * 3u + 1u] = (uint8_t)((p >> 8) & 0xFFu);
-            row[1u + x * 3u + 2u] = (uint8_t)((p >> 16) & 0xFFu);
+        // Отражаем пробу внутрь [-1, 1], чтобы моторная кора не залипала в насыщении
+        float dS = 0.0, dT = 0.0;
+        if (pc.eval_mode == 0u) {
+            float uS = randSym(rng);
+            float uT = randSym(rng);
+            // Минимальная амплитуда зонда 0.35 * eps_scale -> чистый сигнал без деления на 0
+            dS = ((uS >= 0.0) ? (0.35 + 0.65 * uS) : (-0.35 + 0.65 * uS)) * pc.eps_scale;
+            dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * pc.eps_scale;
+            if (steerRaw + dS >  1.0 || steerRaw + dS < -1.0) dS = -dS;
+            if (thrRaw   + dT >  1.0 || thrRaw   + dT < -1.0) dT = -dT;
         }
-    }
 
-    size_t nblocks  = (raw_len + 65534u) / 65535u;
-    size_t idat_len = 2u + raw_len + nblocks * 5u + 4u;
-    uint8_t *idat = (uint8_t *)malloc(idat_len);
-    if (!idat) { free(raw); fclose(f); return 0; }
+        float steer = clamp(steerRaw + dS, -1.0, 1.0);
+        float thr   = clamp(thrRaw   + dT, -1.0, 1.0);
+        float actual_dS = steer - steerRaw;
+        float actual_dT = thr   - thrRaw;
 
-    size_t p = 0u, off = 0u;
-    idat[p++] = 0x78u;
-    idat[p++] = 0x01u;
-    while (off < raw_len) {
-        size_t blk = raw_len - off;
-        if (blk > 65535u) blk = 65535u;
-        uint16_t blen = (uint16_t)blk;
-        uint16_t nlen = (uint16_t)(~blen);
-        idat[p++] = (off + blk == raw_len) ? 1u : 0u;
-        idat[p++] = (uint8_t)(blen & 0xFFu); idat[p++] = (uint8_t)(blen >> 8);
-        idat[p++] = (uint8_t)(nlen & 0xFFu); idat[p++] = (uint8_t)(nlen >> 8);
-        memcpy(idat + p, raw + off, blk);
-        p += blk; off += blk;
-    }
-    put_be32(idat + p, adler32_raw(raw, raw_len));
-    p += 4u;
+        // 1. Реальный шаг в SDF-мире
+        float nh = h + 0.24 * steer;
+        float nv = 0.24 + 0.14 * thr;
+        vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
+        float nsdf = arenaSdf(np);
 
-    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    fwrite(sig, 1, 8, f);
-    uint8_t ihdr[13] = {0};
-    put_be32(ihdr + 0, w); put_be32(ihdr + 4, h);
-    ihdr[8] = 8u; ihdr[9] = 2u;
-    write_png_chunk(f, "IHDR", ihdr, 13u);
-    write_png_chunk(f, "IDAT", idat, (uint32_t)p);
-    write_png_chunk(f, "IEND", NULL, 0u);
+        float r_real = evalStepReward(p, h, g, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer, thr);
 
-    free(idat); free(raw); fclose(f);
-    return 1;
-}
-
-// --- 1080p GPU Brain Renderer (reuses untouched neuro_render_lds.spv @ ~10ms!) ---
-static void render_brain_1080p(VkCtx *ctx, VkPhysicalDevice pd, const char *png_path,
-                               float yaw_deg, float pitch_deg, float cam_dist) {
-    VkDeviceSize fbSz = (VkDeviceSize)RENDER_W * (VkDeviceSize)RENDER_H * sizeof(uint32_t);
-    VkBuffer bufFb, bufFbStage;
-    VkDeviceMemory memFb, memFbStage;
-    create_buf(ctx->dev, pd, fbSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &bufFb, &memFb);
-    create_buf(ctx->dev, pd, fbSz, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bufFbStage, &memFbStage);
-
-    VkDescriptorSetLayoutBinding rbnd[2] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}
-    };
-    VkDescriptorSetLayout rdsl;
-    VkDescriptorSetLayoutCreateInfo rdslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = rbnd };
-    VK_CHECK(vkCreateDescriptorSetLayout(ctx->dev, &rdslci, NULL, &rdsl));
-
-    VkPushConstantRange rpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RenderPush) };
-    VkPipelineLayout rpl;
-    VkPipelineLayoutCreateInfo rplci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &rdsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &rpcr };
-    VK_CHECK(vkCreatePipelineLayout(ctx->dev, &rplci, NULL, &rpl));
-
-    VkShaderModule smRend = load_spv(ctx->dev, SHADER_DIR "/neuro_render_lds.spv");
-    VkComputePipelineCreateInfo rcpci = {
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = smRend, .pName = "main" },
-        .layout = rpl
-    };
-    VkPipeline pipeRend;
-    VK_CHECK(vkCreateComputePipelines(ctx->dev, VK_NULL_HANDLE, 1, &rcpci, NULL, &pipeRend));
-
-    VkDescriptorPoolSize rdps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
-    VkDescriptorPool rdp;
-    VkDescriptorPoolCreateInfo rdpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &rdps };
-    VK_CHECK(vkCreateDescriptorPool(ctx->dev, &rdpci, NULL, &rdp));
-
-    VkDescriptorSet rdset;
-    VkDescriptorSetAllocateInfo rdsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rdp, .descriptorSetCount = 1, .pSetLayouts = &rdsl };
-    VK_CHECK(vkAllocateDescriptorSets(ctx->dev, &rdsai, &rdset));
-
-    VkDescriptorBufferInfo rbiPool = { ctx->bufA, 0, ctx->poolSz };
-    VkDescriptorBufferInfo rbiFb   = { bufFb, 0, fbSz };
-    VkWriteDescriptorSet rwd[2] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rdset, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &rbiPool },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rdset, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &rbiFb }
-    };
-    vkUpdateDescriptorSets(ctx->dev, 2, rwd, 0, NULL);
-
-    const float deg2rad = 3.14159265f / 180.0f;
-    float yr = yaw_deg * deg2rad, pr = pitch_deg * deg2rad;
-    float tgt[3] = { 6.9f, 7.6f, 7.9f };
-    float eye[3] = {
-        tgt[0] + sinf(yr) * cosf(pr) * cam_dist,
-        tgt[1] + sinf(pr) * cam_dist,
-        tgt[2] + cosf(yr) * cosf(pr) * cam_dist
-    };
-    float fwd[3] = { tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2] };
-    float fl = sqrtf(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
-    fwd[0] /= fl; fwd[1] /= fl; fwd[2] /= fl;
-    float rgt[3] = { -fwd[2], 0.0f, fwd[0] };
-    float rl = sqrtf(rgt[0]*rgt[0] + rgt[2]*rgt[2]);
-    rgt[0] /= rl; rgt[2] /= rl;
-    float up[3] = {
-        rgt[1]*fwd[2] - rgt[2]*fwd[1],
-        rgt[2]*fwd[0] - rgt[0]*fwd[2],
-        rgt[0]*fwd[1] - rgt[1]*fwd[0]
-    };
-
-    RenderPush rpc = {
-        .camPos = { eye[0], eye[1], eye[2], 0.0f },
-        .camRight = { rgt[0], rgt[1], rgt[2], tanf(21.0f * deg2rad) },
-        .camUp = { up[0], up[1], up[2], (float)RENDER_W / (float)RENDER_H },
-        .camFwd = { fwd[0], fwd[1], fwd[2], 0.0f },
-        .width = RENDER_W, .height = RENDER_H, .show_grid = 1u, .pad0 = 0u
-    };
-
-    VkCommandBufferBeginInfo binfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkMemoryBarrier fbBar = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
-    VkBufferCopy fbReg = { 0, 0, fbSz };
-
-    VK_CHECK(vkResetCommandBuffer(ctx->cmd, 0));
-    VK_CHECK(vkBeginCommandBuffer(ctx->cmd, &binfo));
-    vkCmdResetQueryPool(ctx->cmd, ctx->qpool, 0, 2);
-    vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->qpool, 0);
-    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeRend);
-    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rpl, 0, 1, &rdset, 0, NULL);
-    vkCmdPushConstants(ctx->cmd, rpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RenderPush), &rpc);
-    vkCmdDispatch(ctx->cmd, (RENDER_W + 7u) / 8u, (RENDER_H + 7u) / 8u, 1u);
-    vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->qpool, 1);
-    vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &fbBar, 0, NULL, 0, NULL);
-    vkCmdCopyBuffer(ctx->cmd, bufFb, bufFbStage, 1, &fbReg);
-    VK_CHECK(vkEndCommandBuffer(ctx->cmd));
-
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
-    VK_CHECK(vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE));
-    VK_CHECK(vkQueueWaitIdle(ctx->queue));
-
-    uint64_t ts[2] = {0, 0};
-    VK_CHECK(vkGetQueryPoolResults(ctx->dev, ctx->qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-    double gpu_ms = (double)(ts[1] - ts[0]) * ctx->tsPeriodNs * 1e-6;
-
-    void *pFb = NULL;
-    VK_CHECK(vkMapMemory(ctx->dev, memFbStage, 0, fbSz, 0, &pFb));
-    int ok = write_png_rgb24(png_path, (const uint32_t *)pFb, RENDER_W, RENDER_H);
-    vkUnmapMemory(ctx->dev, memFbStage);
-    printf("[RENDER BRAIN 1080P] %s -> %s | GPU=%.2f ms | Active=%u\n", ok ? "SAVED" : "FAIL", png_path, gpu_ms, ctx->st->active_count);
-
-    vkDestroyDescriptorPool(ctx->dev, rdp, NULL);
-    vkDestroyPipeline(ctx->dev, pipeRend, NULL);
-    vkDestroyPipelineLayout(ctx->dev, rpl, NULL);
-    vkDestroyDescriptorSetLayout(ctx->dev, rdsl, NULL);
-    vkDestroyShaderModule(ctx->dev, smRend, NULL);
-    vkDestroyBuffer(ctx->dev, bufFb, NULL);      vkFreeMemory(ctx->dev, memFb, NULL);
-    vkDestroyBuffer(ctx->dev, bufFbStage, NULL); vkFreeMemory(ctx->dev, memFbStage, NULL);
-}
-
-// --- 1080x1080 Top-Down SDF Arena Trajectory Plot (real GPU-recorded paths) ---
-static void plot_dot(uint32_t *fb, int W, int H, int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b) {
-    for (int dy = -rad; dy <= rad; ++dy) {
-        int y = cy + dy;
-        if (y < 0 || y >= H) continue;
-        for (int dx = -rad; dx <= rad; ++dx) {
-            int x = cx + dx;
-            if (x < 0 || x >= W || dx * dx + dy * dy > rad * rad) continue;
-            fb[y * W + x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
+        float eventCode = 0.0;
+        if (nsdf < 0.48) {
+            eventCode = -1.0;
+            ag.collisions++;
+            vec2 grad = sdfGrad(np);
+            np += grad * (0.68 - nsdf);
+            np = clamp(np, vec2(-9.3), vec2(9.3));
+            nh += ((randSym(rng) >= 0.0) ? 0.55 : -0.55);
+            nsdf = arenaSdf(np);
         }
-    }
-}
 
-static void render_arena_map_png(const char *path, const float *traj, uint32_t count) {
-    const int W = 1080, H = 1080;
-    const float pillars[6][3] = {
-        { 0.0f,  0.0f, 1.75f}, {-4.5f, -3.5f, 1.55f}, { 4.5f,  3.5f, 1.55f},
-        {-4.2f,  4.2f, 1.45f}, { 4.2f, -4.2f, 1.45f}, { 0.0f, -6.2f, 1.20f}
-    };
-    uint32_t *fb = (uint32_t *)malloc((size_t)W * (size_t)H * sizeof(uint32_t));
-    if (!fb) return;
-
-    for (int y = 0; y < H; ++y) {
-        float wy = ((float)(H - 1 - y) / (float)(H - 1) * 2.0f - 1.0f) * 10.8f;
-        for (int x = 0; x < W; ++x) {
-            float wx = ((float)x / (float)(W - 1) * 2.0f - 1.0f) * 10.8f;
-            float d = fminf(10.0f - fabsf(wx), 10.0f - fabsf(wy));
-            for (int i = 0; i < 6; ++i) {
-                float dx = wx - pillars[i][0], dy = wy - pillars[i][1];
-                d = fminf(d, sqrtf(dx * dx + dy * dy) - pillars[i][2]);
-            }
-            float r = 0.04f, g = 0.06f, b = 0.11f;
-            if (d < 0.0f) {
-                r = 0.16f; g = 0.12f; b = 0.24f; // Внутри SDF препятствия / стены
-                if (d > -0.14f) { r = 0.95f; g = 0.25f; b = 0.45f; } // Неоновый контур
-            } else {
-                float ring = 0.5f + 0.5f * cosf(d * 6.28318f);
-                if (ring > 0.96f) { r += 0.05f; g += 0.09f; b += 0.16f; }
-                float gx = fabsf(wx - roundf(wx)), gy = fabsf(wy - roundf(wy));
-                if (gx < 0.03f || gy < 0.03f) { r += 0.025f; g += 0.04f; b += 0.07f; }
-            }
-            uint8_t R = (uint8_t)(fminf(r, 1.0f) * 255.0f);
-            uint8_t G = (uint8_t)(fminf(g, 1.0f) * 255.0f);
-            uint8_t B = (uint8_t)(fminf(b, 1.0f) * 255.0f);
-            fb[y * W + x] = (uint32_t)R | ((uint32_t)G << 8) | ((uint32_t)B << 16) | 0xFF000000u;
+        float ndist = length(g - np);
+        if (ndist < 1.35) {
+            eventCode = 1.0;
+            ag.goals_hit++;
+            g = pickGoal(np, rng);
+            ag.goal_x = g.x;
+            ag.goal_y = g.y;
         }
-    }
 
-    const uint8_t epCol[4][3] = { {0, 235, 255}, {40, 255, 140}, {255, 180, 40}, {255, 70, 175} };
-    for (uint32_t i = 0; i < count; ++i) {
-        float wx = traj[i * 4u + 0u], wy = traj[i * 4u + 1u];
-        int ep = ((int)traj[i * 4u + 2u]) & 3;
-        float ev = traj[i * 4u + 3u];
-        int px = (int)(((wx / 10.8f) * 0.5f + 0.5f) * (float)(W - 1));
-        int py = H - 1 - (int)(((wy / 10.8f) * 0.5f + 0.5f) * (float)(H - 1));
-
-        // Линия от предыдущей точки того же эпизода
-        if (i > 0u && (((int)traj[(i - 1u) * 4u + 2u]) & 3) == ep) {
-            float pwx = traj[(i - 1u) * 4u + 0u], pwy = traj[(i - 1u) * 4u + 1u];
-            int px0 = (int)(((pwx / 10.8f) * 0.5f + 0.5f) * (float)(W - 1));
-            int py0 = H - 1 - (int)(((pwy / 10.8f) * 0.5f + 0.5f) * (float)(H - 1));
-            for (int s = 0; s <= 12; ++s) {
-                float t = (float)s / 12.0f;
-                int lx = (int)(px0 + (px - px0) * t);
-                int ly = (int)(py0 + (py - py0) * t);
-                plot_dot(fb, W, H, lx, ly, 2, epCol[ep][0], epCol[ep][1], epCol[ep][2]);
+        // 2. Мозжечковый причинный Advantage (развязка руля и тяги, 0% фонового шума!)
+        float errS = 0.0, errT = 0.0;
+        if (pc.eval_mode == 0u) {
+            float r_base = evalStepReward(p, h, vec2(ag.goal_x, ag.goal_y),
+                                          ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thrRaw);
+            // Для честного сравнения при сборе маяка используем исходную точку маяка g_orig
+            vec2 g_orig = (eventCode > 0.5) ? (np) : vec2(ag.goal_x, ag.goal_y);
+            if (eventCode <= 0.5) {
+                float r_s = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer,    thrRaw);
+                float r_t = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thr);
+                float gS = (abs(actual_dS) > 0.03) ? ((r_s - r_base) / actual_dS) : 0.0;
+                float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
+                errS = clamp(gS * 0.85, -1.8, 1.8);
+                errT = clamp(gT * 1.25, -1.8, 1.8);
             }
         }
-        if (ev > 0.5f)       plot_dot(fb, W, H, px, py, 9, 255, 235, 60); // Маяк собран! (Золото)
-        else if (ev < -0.5f) plot_dot(fb, W, H, px, py, 7, 255, 40, 60);  // Коллизия! (Красный)
-    }
 
-    int ok = write_png_rgb24(path, fb, (uint32_t)W, (uint32_t)H);
-    printf("[RENDER ARENA 1080P] %s -> %s (%ux%u, %u traj pts)\n", ok ? "SAVED" : "FAIL", path, (uint32_t)W, (uint32_t)H, count);
-    free(fb);
-}
+        ag.err_steer = errS;
+        ag.err_thr   = errT;
+        ag.eps_steer = actual_dS;
+        ag.eps_thr   = actual_dT;
+        ag.last_r    = r_real;
+        ag.last_td   = clamp(0.5 * (abs(errS) + abs(errT)), 0.0, 2.0);
+        ag.reward_accum  += r_real;
+        ag.dist_accum    += ndist;
+        ag.min_sdf_accum += nsdf;
 
-static uint32_t seed_blind_agent(NeuroMetaCluster *pool, uint32_t seed) {
-    memset(pool, 0, sizeof(NeuroMetaCluster) * GRID_N);
-    for (uint32_t i = 0; i < GRID_N; ++i) {
-        pool[i].axon_dst0 = 0xFFFFFFFFu;
-        pool[i].axon_dst1 = 0xFFFFFFFFu;
-        pool[i].seed_hash = (i + 1u) * 2654435761u ^ (seed * 0x9E3779B9u);
-    }
-    uint32_t active = 0;
-    // 6 Sensory inputs on X=4 (Lidar L/C/R + Goal sin/cos + Clearance grad)
-    for (uint32_t z = 7; z <= 8; ++z) {
-        for (uint32_t y = 6; y <= 8; ++y) {
-            uint32_t id = flat_idx(4, y, z);
-            pool[id].flags_role = ROLE_INPUT;
-            pool[id].energy = 1.0f;
-            pool[id].morph_y = 0.50f;
-            active++;
-        }
-    }
-    // 4 Motor outputs on X=9 (y=7 steer, y=8 throttle), 0 pre-wired axons!
-    for (uint32_t z = 7; z <= 8; ++z) {
-        for (uint32_t y = 7; y <= 8; ++y) {
-            uint32_t id = flat_idx(9, y, z);
-            pool[id].flags_role = ROLE_OUTPUT;
-            pool[id].energy = 1.0f;
-            pool[id].w_lat_lo = ((y + z) & 1u) ? 0x16EA16EAu : 0xEA16EA16u;
-            pool[id].w_lat_hi = ((y + z) & 1u) ? 0xEA1616EAu : 0x16EAEA16u;
-            pool[id].w_local_packed = ((y + z) & 1u) ? 0x00006969u : 0x00009696u;
-            pool[id].active_mask = 0xFFu;
-            pool[id].axon_dst0 = 0xFFFFFFFFu;
-            pool[id].axon_dst1 = 0xFFFFFFFFu;
-            active++;
-        }
-    }
-    return active;
-}
+        ag.next_px = np.x;
+        ag.next_py = np.y;
+        ag.next_heading = nh;
+        ag.next_speed = nv;
 
-static void record_env_dispatch(VkCtx *ctx, const EnvPush *epc, const VkMemoryBarrier *bar) {
-    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeEnv);
-    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->plEnv, 0, 1, &ctx->dsEnv, 0, NULL);
-    vkCmdPushConstants(ctx->cmd, ctx->plEnv, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EnvPush), epc);
-    vkCmdDispatch(ctx->cmd, 1, 1, 1);
-    vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, bar, 0, NULL, 0, NULL);
-}
+        float ns[6];
+        computeSensors(np, nh, g, ns);
+        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
 
-// 100% честный Frozen Eval: 4 эпизода x 256 шагов физики с lr=0, eps=0 и бэкапом PoolA!
-static ArenaEval eval_frozen_arena(VkCtx *ctx, const char *label, uint32_t eval_seed) {
-    const float starts[4][3] = {
-        {-7.6f, -7.6f,  0.55f}, { 7.6f, -7.6f,  2.45f},
-        { 7.6f,  7.6f, -2.45f}, {-7.6f,  7.6f, -0.55f}
-    };
-    VkCommandBufferBeginInfo binfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
-    VkMemoryBarrier compBar = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
-    VkBufferCopy reg = { 0, 0, ctx->poolSz };
-
-    // Backup PoolA + AgentState
-    AgentState saved_ag = *ctx->ag;
-    VK_CHECK(vkResetCommandBuffer(ctx->cmd, 0));
-    VK_CHECK(vkBeginCommandBuffer(ctx->cmd, &binfo));
-    vkCmdCopyBuffer(ctx->cmd, ctx->bufA, ctx->bufBackup, 1, &reg);
-    VK_CHECK(vkEndCommandBuffer(ctx->cmd));
-    VK_CHECK(vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE));
-    VK_CHECK(vkQueueWaitIdle(ctx->queue));
-
-    memset(ctx->ag, 0, sizeof(AgentState));
-    ctx->ag->rng_state = eval_seed * 747796405u + 2891336453u;
-
-    for (uint32_t ep = 0; ep < 4u; ++ep) {
-        // Submit 256 physics steps in 4 chunks of 64 (0 TDR risk!)
-        for (uint32_t chunk = 0; chunk < 4u; ++chunk) {
-            VK_CHECK(vkResetCommandBuffer(ctx->cmd, 0));
-            VK_CHECK(vkBeginCommandBuffer(ctx->cmd, &binfo));
-
-            if (chunk == 0u) {
-                EnvPush rset = { .phase = 0u, .phys_step = 0u, .eps_scale = 0.0f, .eval_mode = 1u,
-                                 .start_x = starts[ep][0], .start_y = starts[ep][1], .start_h = starts[ep][2], .ep_id = ep };
-                record_env_dispatch(ctx, &rset, &compBar);
-            }
-
-            for (uint32_t k = 0; k < 64u; ++k) {
-                uint32_t pstep = ep * 256u + chunk * 64u + k;
-                // 6 forward ticks (A->B->A x3) -> settled motor output in PoolA
-                for (uint32_t sub = 0u; sub < 6u; ++sub) {
-                    NeuroPush npc = { .lr = 0.0f, .growth_thresh = 2.5f, .prune_thresh = 0.0f,
-                                      .phys_step = pstep, .subtick = sub, .max_clusters = ctx->max_clusters };
-                    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeStep);
-                    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->plBrain, 0, 1, &ctx->dsBrain[sub & 1u], 0, NULL);
-                    vkCmdPushConstants(ctx->cmd, ctx->plBrain, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuroPush), &npc);
-                    vkCmdDispatch(ctx->cmd, 4, 4, 4);
-                    vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
-                }
-                EnvPush actp = { .phase = 1u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 1u, .ep_id = ep };
-                EnvPush cmp  = { .phase = 2u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 1u, .ep_id = ep };
-                record_env_dispatch(ctx, &actp, &compBar);
-                record_env_dispatch(ctx, &cmp,  &compBar);
-            }
-            VK_CHECK(vkEndCommandBuffer(ctx->cmd));
-            VK_CHECK(vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE));
-            VK_CHECK(vkQueueWaitIdle(ctx->queue));
-        }
-    }
-
-    ArenaEval ev = {
-        .goals      = ctx->ag->goals_hit,
-        .collisions = ctx->ag->collisions,
-        .avg_reward = (double)ctx->ag->reward_accum / 1024.0,
-        .avg_sdf    = (double)ctx->ag->min_sdf_accum / 1024.0
-    };
-    printf("[%s] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=%u | Collisions=%u | AvgReward=%+.3f | AvgClearance=%.2f\n",
-           label, ev.goals, ev.collisions, ev.avg_reward, ev.avg_sdf);
-
-    // Restore PoolA + AgentState (keep Traj buffer intact for arena PNG!)
-    *ctx->ag = saved_ag;
-    VK_CHECK(vkResetCommandBuffer(ctx->cmd, 0));
-    VK_CHECK(vkBeginCommandBuffer(ctx->cmd, &binfo));
-    vkCmdCopyBuffer(ctx->cmd, ctx->bufBackup, ctx->bufA, 1, &reg);
-    VK_CHECK(vkEndCommandBuffer(ctx->cmd));
-    VK_CHECK(vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE));
-    VK_CHECK(vkQueueWaitIdle(ctx->queue));
-    return ev;
-}
-
-int main(int argc, char **argv) {
-    uint32_t phys_steps   = 8192;
-    uint32_t max_clusters = 300;
-    uint32_t seed         = 101;
-    int      verify       = 0;
-    int      quiet_csv    = 0;
-    const char *render_prefix = NULL;
-
-    for (int i = 1; i < argc; ++i) {
-        if      (!strcmp(argv[i], "--steps")         && i + 1 < argc) phys_steps    = (uint32_t)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--max")           && i + 1 < argc) max_clusters  = (uint32_t)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--seed")          && i + 1 < argc) seed          = (uint32_t)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--render-prefix") && i + 1 < argc) render_prefix = argv[++i];
-        else if (!strcmp(argv[i], "--verify"))    verify = 1;
-        else if (!strcmp(argv[i], "--quiet-csv")) quiet_csv = 1;
-    }
-
-    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "prism-neuro-vox-v2", .apiVersion = VK_API_VERSION_1_2 };
-    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-    VkInstance inst; VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
-
-    uint32_t devCnt = 0; vkEnumeratePhysicalDevices(inst, &devCnt, NULL);
-    VkPhysicalDevice devs[8]; if (devCnt > 8) devCnt = 8;
-    vkEnumeratePhysicalDevices(inst, &devCnt, devs);
-
-    VkPhysicalDevice pd = devs[0];
-    VkPhysicalDeviceProperties props;
-    for (uint32_t i = 0; i < devCnt; ++i) {
-        vkGetPhysicalDeviceProperties(devs[i], &props);
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = devs[i]; break; }
-    }
-    vkGetPhysicalDeviceProperties(pd, &props);
-    printf("[PRISM-NEURO-VOX v2.0 EMBODIED SDF] GPU: %s (type=%d, tsPeriod=%.2f ns) | seed=%u | steps=%u | max=%u\n",
-           props.deviceName, props.deviceType, props.limits.timestampPeriod, seed, phys_steps, max_clusters);
-
-    uint32_t qfCnt = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, NULL);
-    VkQueueFamilyProperties qfp[16]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, qfp);
-    uint32_t qf = 0;
-    for (uint32_t i = 0; i < qfCnt; ++i) if (qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
-
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qf, .queueCount = 1, .pQueuePriorities = &prio };
-    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
-    VkDevice dev; VK_CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
-    VkQueue queue; vkGetDeviceQueue(dev, qf, 0, &queue);
-
-    VkDeviceSize poolSz = sizeof(NeuroMetaCluster) * GRID_N;
-    VkDeviceSize trajSz = (VkDeviceSize)TRAJ_MAX * 4u * sizeof(float);
-    VkBuffer bufA, bufB, bufBackup, bufStats, bufAgent, bufTraj, bufStage;
-    VkDeviceMemory memA, memB, memBackup, memStats, memAgent, memTraj, memStage;
-
-    create_buf(dev, pd, poolSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &bufA, &memA);
-    create_buf(dev, pd, poolSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &bufB, &memB);
-    create_buf(dev, pd, poolSz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &bufBackup, &memBackup);
-    create_buf(dev, pd, sizeof(NeuroStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bufStats, &memStats);
-    create_buf(dev, pd, sizeof(AgentState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bufAgent, &memAgent);
-    create_buf(dev, pd, trajSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bufTraj, &memTraj);
-    create_buf(dev, pd, poolSz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bufStage, &memStage);
-
-    void *pStage = NULL, *pStats = NULL, *pAgent = NULL, *pTraj = NULL;
-    VK_CHECK(vkMapMemory(dev, memStage, 0, poolSz, 0, &pStage));
-    VK_CHECK(vkMapMemory(dev, memStats, 0, sizeof(NeuroStats), 0, &pStats));
-    VK_CHECK(vkMapMemory(dev, memAgent, 0, sizeof(AgentState), 0, &pAgent));
-    VK_CHECK(vkMapMemory(dev, memTraj,  0, trajSz, 0, &pTraj));
-
-    uint32_t initActive = seed_blind_agent((NeuroMetaCluster *)pStage, seed);
-    NeuroStats *st = (NeuroStats *)pStats;
-    AgentState *ag = (AgentState *)pAgent;
-    memset(st, 0, sizeof(NeuroStats));
-    memset(ag, 0, sizeof(AgentState));
-    st->active_count = initActive;
-    ag->rng_state = seed * 1664525u + 1013904223u;
-
-    // Brain Descriptor Set Layout (4 bindings: PoolIn, PoolOut, Stats, Agent)
-    VkDescriptorSetLayoutBinding bndBrain[4] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}
-    };
-    VkDescriptorSetLayout dslBrain;
-    VkDescriptorSetLayoutCreateInfo dslciB = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = bndBrain };
-    VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslciB, NULL, &dslBrain));
-
-    // Env Descriptor Set Layout (3 bindings: PoolA, Agent, Traj)
-    VkDescriptorSetLayoutBinding bndEnv[3] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}
-    };
-    VkDescriptorSetLayout dslEnv;
-    VkDescriptorSetLayoutCreateInfo dslciE = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = bndEnv };
-    VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslciE, NULL, &dslEnv));
-
-    VkPushConstantRange pcrB = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuroPush) };
-    VkPipelineLayout plBrain;
-    VkPipelineLayoutCreateInfo plciB = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dslBrain, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcrB };
-    VK_CHECK(vkCreatePipelineLayout(dev, &plciB, NULL, &plBrain));
-
-    VkPushConstantRange pcrE = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EnvPush) };
-    VkPipelineLayout plEnv;
-    VkPipelineLayoutCreateInfo plciE = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dslEnv, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcrE };
-    VK_CHECK(vkCreatePipelineLayout(dev, &plciE, NULL, &plEnv));
-
-    VkShaderModule smStep  = load_spv(dev, SHADER_DIR "/neuro_step_lds.spv");
-    VkShaderModule smMorph = load_spv(dev, SHADER_DIR "/neuro_morpho.spv");
-    VkShaderModule smEnv   = load_spv(dev, SHADER_DIR "/agent_env.spv");
-
-    VkComputePipelineCreateInfo cpci[3] = {
-        { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = smStep,  .pName = "main" }, .layout = plBrain },
-        { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = smMorph, .pName = "main" }, .layout = plBrain },
-        { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = smEnv,   .pName = "main" }, .layout = plEnv }
-    };
-    VkPipeline pipes[3];
-    VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 3, cpci, NULL, pipes));
-
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 };
-    VkDescriptorPool dp;
-    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 3, .poolSizeCount = 1, .pPoolSizes = &dps };
-    VK_CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &dp));
-
-    VkDescriptorSetLayout lays[3] = { dslBrain, dslBrain, dslEnv };
-    VkDescriptorSet dsets[3];
-    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp, .descriptorSetCount = 3, .pSetLayouts = lays };
-    VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
-
-    VkDescriptorBufferInfo biA = { bufA, 0, poolSz }, biB = { bufB, 0, poolSz }, biS = { bufStats, 0, sizeof(NeuroStats) },
-                           biAg = { bufAgent, 0, sizeof(AgentState) }, biTr = { bufTraj, 0, trajSz };
-    VkWriteDescriptorSet wd[11] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biA },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biB },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biS },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biAg },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biB },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biA },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biS },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biAg },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[2], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biA },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[2], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biAg },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[2], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &biTr }
-    };
-    vkUpdateDescriptorSets(dev, 11, wd, 0, NULL);
-
-    VkCommandPool cmdPool;
-    VkCommandPoolCreateInfo cpinfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qf };
-    VK_CHECK(vkCreateCommandPool(dev, &cpinfo, NULL, &cmdPool));
-    VkCommandBuffer cmd;
-    VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cmdPool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-    VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
-
-    VkQueryPool qpool;
-    VkQueryPoolCreateInfo qpci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
-    VK_CHECK(vkCreateQueryPool(dev, &qpci, NULL, &qpool));
-
-    VkCtx ctx = {
-        .dev = dev, .queue = queue, .cmd = cmd, .qpool = qpool,
-        .pipeStep = pipes[0], .pipeMorph = pipes[1], .pipeEnv = pipes[2],
-        .plBrain = plBrain, .plEnv = plEnv, .dsBrain = { dsets[0], dsets[1] }, .dsEnv = dsets[2],
-        .bufA = bufA, .bufB = bufB, .bufBackup = bufBackup, .bufStats = bufStats,
-        .bufAgent = bufAgent, .bufTraj = bufTraj, .bufStage = bufStage,
-        .st = st, .ag = ag, .traj = (float *)pTraj, .pStage = pStage, .poolSz = poolSz,
-        .tsPeriodNs = (double)props.limits.timestampPeriod, .max_clusters = max_clusters
-    };
-
-    // Upload initial 10-cluster Blind-Seed brain
-    VkCommandBufferBeginInfo binfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkBufferCopy reg = { 0, 0, poolSz };
-    VK_CHECK(vkBeginCommandBuffer(cmd, &binfo));
-    vkCmdCopyBuffer(cmd, bufStage, bufA, 1, &reg);
-    vkCmdFillBuffer(cmd, bufB, 0, poolSz, 0);
-    VK_CHECK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
-    VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-    VK_CHECK(vkQueueWaitIdle(queue));
-
-    // === HONEST BEFORE-TRAINING BASELINE (Step 0, 10 clusters, 0 relays) ===
-    ArenaEval base_ev = eval_frozen_arena(&ctx, "BASELINE_UNTRAINED", seed + 999u);
-
-    if (!quiet_csv) {
-        printf("phys_step,active,o0_saved_pct,born,pruned,synapses,goals,collisions,avg_reward,wave64_skips,gpu_ms_pstep,nans\n");
-    }
-
-    const float train_starts[4][3] = {
-        {-7.6f, -7.6f,  0.55f}, { 7.6f, -7.6f,  2.45f},
-        { 7.6f,  7.6f, -2.45f}, {-7.6f,  7.6f, -0.55f}
-    };
-    const uint32_t BATCH = 64; // 64 physics steps per submit (~27 ms -> 0 TDR risk!)
-    VkMemoryBarrier compBar = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
-    VkMemoryBarrier fillBar = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
-
-    double total_gpu_ms = 0.0;
-    for (uint32_t base = 0; base < phys_steps; base += BATCH) {
-        uint32_t run = (base + BATCH <= phys_steps) ? BATCH : (phys_steps - base);
-        uint32_t prev_goals = ag->goals_hit, prev_cols = ag->collisions;
-        float prev_rew = ag->reward_accum;
-
-        VK_CHECK(vkResetCommandBuffer(cmd, 0));
-        VK_CHECK(vkBeginCommandBuffer(cmd, &binfo));
-        vkCmdResetQueryPool(cmd, qpool, 0, 2);
-        vkCmdFillBuffer(cmd, bufStats, 16, 16, 0);
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fillBar, 0, NULL, 0, NULL);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
-
-        for (uint32_t k = 0; k < run; ++k) {
-            uint32_t pstep = base + k;
-            if ((pstep & 255u) == 0u) {
-                uint32_t ep = (pstep >> 8u) & 3u;
-                EnvPush rset = { .phase = 0u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 0u,
-                                 .start_x = train_starts[ep][0], .start_y = train_starts[ep][1], .start_h = train_starts[ep][2], .ep_id = ep };
-                record_env_dispatch(&ctx, &rset, &compBar);
-            }
-
-            float prog  = (float)pstep / (float)(phys_steps > 1u ? phys_steps - 1u : 1u);
-            float lr    = (prog < 0.65f) ? (0.42f - 0.18f * (prog / 0.65f)) : (0.24f - 0.18f * ((prog - 0.65f) / 0.35f));
-            float g_thr = (prog < 0.65f) ? 0.48f : 1.50f;
-            float p_thr = (prog < 0.65f) ? 0.16f : (0.16f + 0.10f * ((prog - 0.65f) / 0.35f));
-            float eps_s = 0.45f * (1.0f - 0.65f * prog); // Затухающая моторная разведка 0.45 -> 0.16
-
-            if (k == run - 1u) {
-                vkCmdFillBuffer(cmd, bufStats, 24, 8, 0);
-                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fillBar, 0, NULL, 0, NULL);
-            }
-
-            // 6 forward ticks (A->B->A x3) -> settled motor output in PoolA
-            for (uint32_t sub = 0u; sub < 6u; ++sub) {
-                NeuroPush npc = { .lr = lr, .growth_thresh = g_thr, .prune_thresh = p_thr,
-                                  .phys_step = pstep, .subtick = sub, .max_clusters = max_clusters };
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[0]);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plBrain, 0, 1, &dsets[sub & 1u], 0, NULL);
-                vkCmdPushConstants(cmd, plBrain, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuroPush), &npc);
-                vkCmdDispatch(cmd, 4, 4, 4);
-                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
-            }
-
-            // Physics Act & Dopamine Critic (reads PoolA)
-            EnvPush actp = { .phase = 1u, .phys_step = pstep, .eps_scale = eps_s, .eval_mode = 0u };
-            record_env_dispatch(&ctx, &actp, &compBar);
-
-            // Subtick 6: Dopamine DFA Feedback (A -> B) + Pass 2: Morpho Plasticity (B -> A)
-            NeuroPush fbpc = { .lr = lr, .growth_thresh = g_thr, .prune_thresh = p_thr,
-                               .phys_step = pstep, .subtick = 6u, .max_clusters = max_clusters };
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[0]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plBrain, 0, 1, &dsets[0], 0, NULL);
-            vkCmdPushConstants(cmd, plBrain, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuroPush), &fbpc);
-            vkCmdDispatch(cmd, 4, 4, 4);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
-
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[1]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plBrain, 0, 1, &dsets[1], 0, NULL);
-            vkCmdPushConstants(cmd, plBrain, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuroPush), &fbpc);
-            vkCmdDispatch(cmd, 4, 4, 4);
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
-
-            // Commit S_{t+1}
-            EnvPush cmp = { .phase = 2u, .phys_step = pstep, .eps_scale = eps_s, .eval_mode = 0u };
-            record_env_dispatch(&ctx, &cmp, &compBar);
+        if (pc.eval_mode != 0u && ag.traj_count < 1024u) {
+            Traj[ag.traj_count] = vec4(np.x, np.y, float(pc.ep_id), eventCode);
+            ag.traj_count++;
         }
 
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-        VK_CHECK(vkQueueWaitIdle(queue));
-
-        uint64_t ts[2] = {0, 0};
-        VK_CHECK(vkGetQueryPoolResults(dev, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-        double batch_ms = (double)(ts[1] - ts[0]) * ctx.tsPeriodNs * 1e-6;
-        total_gpu_ms += batch_ms;
-
-        if (!quiet_csv && (((base + run) & 255u) == 0u || base + run == phys_steps)) {
-            double o0_pct = 100.0 * (1.0 - (double)st->active_count / (double)GRID_N);
-            printf("%u,%u,%.2f,%u,%u,%u,%u,%u,%+.3f,%u,%.4f,%u\n",
-                   base + run, st->active_count, o0_pct, st->total_born, st->total_pruned,
-                   st->synapse_count, ag->goals_hit - prev_goals, ag->collisions - prev_cols,
-                   (double)(ag->reward_accum - prev_rew) / (double)run,
-                   st->ballot_skipped, batch_ms / (double)run, st->nan_count);
-        }
+        ag.rng_state = rng;
+        return;
     }
 
-    // === HONEST POST-TRAINING FROZEN EVAL (same eval_seed, lr=0, eps=0!) ===
-    ArenaEval fin_ev = eval_frozen_arena(&ctx, "FINAL_EMBODIED", seed + 999u);
-
-    if (verify) {
-        VK_CHECK(vkResetCommandBuffer(cmd, 0));
-        VK_CHECK(vkBeginCommandBuffer(cmd, &binfo));
-        vkCmdCopyBuffer(cmd, bufA, bufStage, 1, &reg);
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-        VK_CHECK(vkQueueWaitIdle(queue));
-
-        NeuroMetaCluster *out = (NeuroMetaCluster *)pStage;
-        uint32_t cnt_act = 0, cnt_axons = 0, cnt_bad = 0;
-        uint32_t layer_cnt[16] = {0}, axons_to_in = 0, axons_internal = 0, bias_hist[4] = {0};
-        for (uint32_t i = 0; i < GRID_N; ++i) {
-            if (isnan(out[i].act) || isinf(out[i].act) || isnan(out[i].energy)) cnt_bad++;
-            uint32_t role = out[i].flags_role & 3u;
-            if (role != 0u) {
-                cnt_act++;
-                layer_cnt[i & 15u]++;
-                if (role == ROLE_RELAY) bias_hist[(out[i].flags_role >> 2u) & 3u]++;
-                uint32_t dsts[2] = { out[i].axon_dst0, out[i].axon_dst1 };
-                for (int d = 0; d < 2; ++d) {
-                    if (dsts[d] < GRID_N) {
-                        cnt_axons++;
-                        if ((dsts[d] & 15u) == 4u) axons_to_in++;
-                        else axons_internal++;
-                    }
-                }
-            }
-        }
-        printf("[TOPOLOGY] Layers X4..X9: [%u | %u, %u, %u, %u | %u] | Axons(to_in=%u, internal=%u) | RelayBias(0:%u, +:%u, mid:%u, deep:%u)\n",
-               layer_cnt[4], layer_cnt[5], layer_cnt[6], layer_cnt[7], layer_cnt[8], layer_cnt[9],
-               axons_to_in, axons_internal, bias_hist[0], bias_hist[1], bias_hist[2], bias_hist[3]);
-        printf("[VERIFY] Active=%u (stats=%u) | LongAxons=%u | NaN/Inf=%u | %s\n",
-               cnt_act, st->active_count, cnt_axons, cnt_bad,
-               (cnt_bad == 0 && cnt_act == st->active_count) ? "100% PASS" : "MISMATCH");
+    // --- PHASE 2: КОММИТ S_{t+1} ---
+    if (pc.phase == 2u) {
+        ag.px = ag.next_px;
+        ag.py = ag.next_py;
+        ag.heading = ag.next_heading;
+        ag.speed = ag.next_speed;
+        vec2 p = vec2(ag.px, ag.py);
+        vec2 g = vec2(ag.goal_x, ag.goal_y);
+        ag.prev_dist = length(g - p);
+        ag.prev_min_sdf = arenaSdf(p);
+        vec2 toG = g - p;
+        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - ag.heading);
+        for (int i = 0; i < 6; ++i) ag.cur_sens[i] = ag.next_sens[i];
+        ag.steps_done++;
+        ag.episode_step++;
     }
-
-    if (render_prefix) {
-        char path[512];
-        snprintf(path, sizeof(path), "%s_brain_1080p.png", render_prefix);
-        render_brain_1080p(&ctx, pd, path, -26.0f, 22.0f, 18.5f);
-        snprintf(path, sizeof(path), "%s_arena_1080p.png", render_prefix);
-        render_arena_map_png(path, ctx.traj, TRAJ_MAX);
-    }
-
-    printf("[V20 SUMMARY] seed=%u | Base(G=%u,C=%u,R=%+.3f) -> Trained(G=%u,C=%u,R=%+.3f,Clr=%.2f) | Active=%u | GPU=%.1f ms (%.3f ms/pstep)\n",
-           seed, base_ev.goals, base_ev.collisions, base_ev.avg_reward,
-           fin_ev.goals, fin_ev.collisions, fin_ev.avg_reward, fin_ev.avg_sdf,
-           st->active_count, total_gpu_ms, total_gpu_ms / (double)phys_steps);
-
-    vkDestroyQueryPool(dev, qpool, NULL);
-    vkDestroyCommandPool(dev, cmdPool, NULL);
-    vkDestroyDescriptorPool(dev, dp, NULL);
-    vkDestroyPipeline(dev, pipes[0], NULL);
-    vkDestroyPipeline(dev, pipes[1], NULL);
-    vkDestroyPipeline(dev, pipes[2], NULL);
-    vkDestroyPipelineLayout(dev, plBrain, NULL);
-    vkDestroyPipelineLayout(dev, plEnv, NULL);
-    vkDestroyDescriptorSetLayout(dev, dslBrain, NULL);
-    vkDestroyDescriptorSetLayout(dev, dslEnv, NULL);
-    vkDestroyShaderModule(dev, smStep, NULL);
-    vkDestroyShaderModule(dev, smMorph, NULL);
-    vkDestroyShaderModule(dev, smEnv, NULL);
-    vkUnmapMemory(dev, memStage); vkUnmapMemory(dev, memStats);
-    vkUnmapMemory(dev, memAgent); vkUnmapMemory(dev, memTraj);
-    vkDestroyBuffer(dev, bufA, NULL);      vkFreeMemory(dev, memA, NULL);
-    vkDestroyBuffer(dev, bufB, NULL);      vkFreeMemory(dev, memB, NULL);
-    vkDestroyBuffer(dev, bufBackup, NULL); vkFreeMemory(dev, memBackup, NULL);
-    vkDestroyBuffer(dev, bufStats, NULL);  vkFreeMemory(dev, memStats, NULL);
-    vkDestroyBuffer(dev, bufAgent, NULL);  vkFreeMemory(dev, memAgent, NULL);
-    vkDestroyBuffer(dev, bufTraj, NULL);   vkFreeMemory(dev, memTraj, NULL);
-    vkDestroyBuffer(dev, bufStage, NULL);  vkFreeMemory(dev, memStage, NULL);
-    vkDestroyDevice(dev, NULL);
-    vkDestroyInstance(inst, NULL);
-    return 0;
 }

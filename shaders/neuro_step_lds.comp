@@ -66,7 +66,8 @@ void main() {
     uint lid = uint(lp.x) + (uint(lp.y) << 2u) + (uint(lp.z) << 4u);
 
     NeuroMetaCluster c = PoolIn[idx];
-    uint role = c.flags_role & 3u;
+    uint role   = c.flags_role & 3u;
+    uint biasTq = bitfieldExtract(c.flags_role, 2, 2);
 
     s_act[lid] = c.act;
     s_err[lid] = c.pred_err;
@@ -108,16 +109,30 @@ void main() {
         return;
     }
 
-    float a0 = readNbrAct(gp, lp, ivec3(-1, 0, 0));
-    float a1 = readNbrAct(gp, lp, ivec3( 1, 0, 0));
-    float a2 = readNbrAct(gp, lp, ivec3( 0,-1, 0));
-    float a3 = readNbrAct(gp, lp, ivec3( 0, 1, 0));
-    float a4 = readNbrAct(gp, lp, ivec3( 0, 0,-1));
-    float a5 = readNbrAct(gp, lp, ivec3( 0, 0, 1));
+    float a0, a1, a2, a3, a4, a5;
+    if (role == 3u) {
+        // Дендритное дерево выхода X=9: собирает 6 точек из коры X=8 и X=7
+        a0 = PoolIn[flatIdx(gp + ivec3(-1,  0,  0))].act;
+        a1 = PoolIn[flatIdx(gp + ivec3(-1, -1,  0))].act;
+        a2 = PoolIn[flatIdx(gp + ivec3(-1,  1,  0))].act;
+        a3 = PoolIn[flatIdx(gp + ivec3(-1,  0, -1))].act;
+        a4 = PoolIn[flatIdx(gp + ivec3(-1,  0,  1))].act;
+        a5 = PoolIn[flatIdx(gp + ivec3(-2,  0,  0))].act;
+    } else {
+        a0 = readNbrAct(gp, lp, ivec3(-1, 0, 0));
+        a1 = readNbrAct(gp, lp, ivec3( 1, 0, 0));
+        a2 = readNbrAct(gp, lp, ivec3( 0,-1, 0));
+        a3 = readNbrAct(gp, lp, ivec3( 0, 1, 0));
+        a4 = readNbrAct(gp, lp, ivec3( 0, 0,-1));
+        a5 = readNbrAct(gp, lp, ivec3( 0, 0, 1));
+    }
     float ax0 = (c.axon_dst0 < 4096u) ? PoolIn[c.axon_dst0].act : 0.0;
     float ax1 = (c.axon_dst1 < 4096u) ? PoolIn[c.axon_dst1].act : 0.0;
 
-    float sum = 0.0;
+    // Встроенный тернарный порог из свободных битов flags_role[3:2] (0 FP mul!)
+    float biasVal = (biasTq == 1u) ? 0.75 : ((biasTq == 2u) ? -0.75 : 0.0);
+
+    float sum = biasVal;
     sum += ternaryAdd(c.w_local_packed, 0, a0);
     sum += ternaryAdd(c.w_local_packed, 1, a1);
     sum += ternaryAdd(c.w_local_packed, 2, a2);
@@ -127,7 +142,10 @@ void main() {
     sum += ternaryAdd(c.w_local_packed, 6, ax0);
     sum += ternaryAdd(c.w_local_packed, 7, ax1);
 
-    float new_act = 0.20 * c.act + 0.80 * tanh(sum * 0.85);
+    // Релеи: биологический однополярный спайк [0, 1] (ломает нечётную симметрию XOR!)
+    // Выход: знаковый tanh [-1, +1] под таргеты -0.8 / +0.8
+    float rawAct = (role == 3u) ? tanh(sum * 0.75) : tanh(max(0.0, sum) * 0.90);
+    float new_act = 0.15 * c.act + 0.85 * rawAct;
     if (isnan(new_act) || isinf(new_act)) {
         new_act = 0.0;
         atomicAdd(stats.nan_count, 1u);
@@ -148,13 +166,13 @@ void main() {
             atomicAdd(stats.err_samples, 1u);
         }
     } else {
-        // DFA от выходной грани X=9 + локальный Predictive Error
         float outErr = 0.5 * (PoolIn[flatIdx(ivec3(9, 7, 8))].pred_err +
                               PoolIn[flatIdx(ivec3(9, 8, 8))].pred_err);
         float fbSign = ((c.seed_hash & 1u) != 0u) ? 1.0 : -1.0;
-        float back_err = e1 * 0.70 + (e0 + e2 + e3 + e4 + e5) * 0.08;
-        float combined = 0.40 * back_err + 0.60 * (fbSign * outErr);
-        float deriv = max(1.0 - new_act * new_act, 0.15);
+        float back_err = e1 * 0.65 + (e0 + e2 + e3 + e4 + e5) * 0.07;
+        float combined = 0.35 * back_err + 0.65 * (fbSign * outErr);
+        // Leaky derivative: не даёт уснувшим релеям умереть навсегда
+        float deriv = (sum > 0.0) ? max(1.0 - rawAct * rawAct, 0.25) : 0.10;
         new_err = clamp(combined * deriv, -2.0, 2.0);
     }
 

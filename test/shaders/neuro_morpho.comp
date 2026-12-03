@@ -264,4 +264,32 @@ void main() {
             // Избирательный 1-hot XOR детектор стреляет ~25% времени -> не морим его голодом!
             float selectivity = clamp(c.trace * 2.5, 0.0, 1.0);
 
-            // Координатно-независимый ретроградный
+            // Координатно-независимый ретроградный NGF: бонус только живым сквозным мостам
+            NeuroMetaCluster dn = PoolIn[flatIdx(gp + ivec3( 1, 0, 0))];
+            NeuroMetaCluster up = PoolIn[flatIdx(gp + ivec3(-1, 0, 0))];
+            uint dnRole = dn.flags_role & 3u;
+            bool hasUpstream = ((up.flags_role & 3u) != 0u) || (c.axon_dst0 < 4096u) || (c.axon_dst1 < 4096u);
+            float trophicBonus = 0.0;
+            if (hasUpstream) {
+                if (dnRole == 3u) trophicBonus = 0.012;
+                else if (dnRole == 1u && dn.energy > 0.50) trophicBonus = 0.0055;
+            }
+
+            float baseCost   = 0.006 + 0.015 * corridorDensity + axonTax;
+            float rewardGain = 0.032 * (0.50 * selectivity + 0.50 * avgStrength) * float(synCnt >= 2u) + trophicBonus;
+            c.energy = clamp(c.energy + rewardGain - baseCost, 0.0, 1.0);
+
+            if (age > 96u && (c.energy < pc.prune_thresh || synCnt == 0u)) {
+                atomicAdd(stats.active_count, 0xFFFFFFFFu);
+                atomicAdd(stats.total_pruned, 1u);
+                c.flags_role = 0u; c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                c.energy = 0.0; c.active_mask = 0u; c.axon_dst0 = 0xFFFFFFFFu; c.axon_dst1 = 0xFFFFFFFFu;
+            } else {
+                atomicAdd(stats.synapse_count, synCnt);
+                c.crc32c = hash32(c.w_local_packed ^ c.flags_role ^ idx);
+            }
+        }
+    }
+
+    PoolOut[idx] = c;
+}

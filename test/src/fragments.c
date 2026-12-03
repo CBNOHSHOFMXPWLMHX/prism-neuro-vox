@@ -22,3 +22,16 @@
             // Гомеостатический пол 130 кластеров защищает кору от каскадного вымирания в Фазе 2!
             if (pc.prune_thresh > 0.0 && stats.active_count > 130u && age > 96u &&
                 (c.energy < pc.prune_thresh || synCnt == 0u || c.morph_y < 0.006)) {
+
+
+
+
+main_deploy.c
+
+Передай агенту, чтобы обязательно вклеил функции plot_ring(), analyze_trajectories() и обновлённый render_arena_map_png() из нашего прошлого пакета v2.0.1 в src/main_deploy.c и вызвал:
+Bullet После BASELINE_UNTRAINED: analyze_trajectories("BEFORE", ctx.traj, TRAJ_MAX); + сохранение %s_arena_before_1080p.png
+Bullet После FINAL_EMBODIED: analyze_trajectories("AFTER", ctx.traj, TRAJ_MAX); + сохранение %s_arena_after_1080p.png
+
+
+
+

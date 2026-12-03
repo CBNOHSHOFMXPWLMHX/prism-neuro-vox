@@ -1,8 +1,17 @@
+mkdir -p logs/pictures
 make clean && make all
-RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 16384 --max 300 --seed 101 --quiet-csv --verify \
-  --render-png logs/brain_v101_parity3_seed101_1080p.png
 
+# 1. Главный шоу-кейс Seed 101: Здоровый 8/8 -> 35% Focal Кратер -> Заживший 8/8 (3 честных 1080p PNG!)
 RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 16384 --max 300 --seed 303 --quiet-csv --verify \
-  --cam-yaw 28 --cam-pitch 24 --render-png logs/brain_v101_parity3_seed303_1080p.png
+  ./build/prism-neuro-vox --steps 16384 --rec-steps 12288 --max 300 --seed 101 \
+  --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
+  --render-prefix logs/pictures/v11_surgery_s101 \
+  | tee logs/run_v11_surgery_s101.txt
+
+# 2. 6-сидовый стресс-тест на воспроизводимость регенерации 8-октантной памяти (без лишних PNG)
+for S in 101 202 303 404 505 1337; do
+  RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
+    ./build/prism-neuro-vox --steps 16384 --rec-steps 12288 --max 300 --seed $S \
+    --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
+    | grep -E "PROBE|LESION|POST_LESION_PARITY3 SUMMARY|TOPOLOGY|VERIFY|V11 SUMMARY"
+done | tee logs/run_v11_surgery_6seeds.txt

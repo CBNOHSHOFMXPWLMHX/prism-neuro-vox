@@ -1,0 +1,25 @@
+=== BLIND SEED 101 ===
+[FROZEN EVAL] Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[FROZEN SUMMARY] Accuracy=3/4 | Frozen_MAE=0.4377
+[TOPOLOGY] Layers X4..X9: [4 | 39, 47, 46, 27 | 2] | Axons(to_in=146, internal=132)
+[VERIFY] Active=165 (stats=165) | LongAxons=278 | NaN/Inf=0 | 100% PASS
+=== BLIND SEED 202 ===
+[FROZEN EVAL] Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[FROZEN SUMMARY] Accuracy=4/4 | Frozen_MAE=0.3050
+[TOPOLOGY] Layers X4..X9: [4 | 39, 46, 47, 30 | 2] | Axons(to_in=146, internal=143)
+[VERIFY] Active=168 (stats=168) | LongAxons=289 | NaN/Inf=0 | 100% PASS
+=== BLIND SEED 303 ===
+[FROZEN EVAL] Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[FROZEN SUMMARY] Accuracy=4/4 | Frozen_MAE=0.2770
+[TOPOLOGY] Layers X4..X9: [4 | 34, 40, 37, 26 | 2] | Axons(to_in=139, internal=115)
+[VERIFY] Active=143 (stats=143) | LongAxons=254 | NaN/Inf=0 | 100% PASS
+=== BLIND SEED 404 ===
+[FROZEN EVAL] Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[FROZEN SUMMARY] Accuracy=4/4 | Frozen_MAE=0.2227
+[TOPOLOGY] Layers X4..X9: [4 | 38, 47, 40, 25 | 2] | Axons(to_in=151, internal=112)
+[VERIFY] Active=156 (stats=156) | LongAxons=263 | NaN/Inf=0 | 100% PASS
+=== BLIND SEED 505 ===
+[FROZEN EVAL] Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[FROZEN SUMMARY] Accuracy=4/4 | Frozen_MAE=0.2681
+[TOPOLOGY] Layers X4..X9: [4 | 38, 42, 43, 26 | 2] | Axons(to_in=143, internal=125)
+[VERIFY] Active=155 (stats=155) | LongAxons=268 | NaN/Inf=0 | 100% PASS

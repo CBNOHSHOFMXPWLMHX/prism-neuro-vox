@@ -54,55 +54,47 @@ static VkShaderModule load_spv(VkDevice dev, const char *path) {
 
 static uint32_t flat_idx(uint32_t x, uint32_t y, uint32_t z) { return x + (y << 4u) + (z << 8u); }
 
-static uint32_t seed_initial_brain(NeuroMetaCluster *pool) {
+static uint32_t seed_initial_brain(NeuroMetaCluster *pool, uint32_t seed) {
     memset(pool, 0, sizeof(NeuroMetaCluster) * GRID_N);
     for (uint32_t i = 0; i < GRID_N; ++i) {
         pool[i].axon_dst0 = 0xFFFFFFFFu;
         pool[i].axon_dst1 = 0xFFFFFFFFu;
-        pool[i].seed_hash = i * 2654435761u + 1337u;
+        pool[i].seed_hash = (i + 1u) * 2654435761u ^ (seed * 0x9E3779B9u);
     }
     uint32_t active = 0;
-    // 4 Input clusters on face X=4
+    // 4 Input clusters on face X=4 (NO relays, NO axons!)
     for (uint32_t y = 6; y <= 9; ++y) {
         uint32_t id = flat_idx(4, y, 8);
         pool[id].flags_role = ROLE_INPUT;
         pool[id].energy = 1.0f;
         active++;
     }
-    // 2 Output clusters on face X=11
+    // 2 Output clusters on face X=9 (NO pre-wired axons: axon_dst0/1 = 0xFFFFFFFF!)
     for (uint32_t y = 7; y <= 8; ++y) {
-        uint32_t id = flat_idx(11, y, 8);
+        uint32_t id = flat_idx(9, y, 8);
         pool[id].flags_role = ROLE_OUTPUT;
         pool[id].energy = 1.0f;
-        pool[id].w_lat_lo = 0x18E81A1Cu;
-        pool[id].w_lat_hi = 0x16E618E4u;
-        pool[id].w_local_packed = 0x00001555u;
-        pool[id].active_mask = 0x3Fu;
+        pool[id].w_lat_lo = 0x16EA16EAu;
+        pool[id].w_lat_hi = 0xEA1616EAu;
+        pool[id].w_local_packed = 0x00006969u;
+        pool[id].active_mask = 0xFFu;
+        pool[id].axon_dst0 = 0xFFFFFFFFu;
+        pool[id].axon_dst1 = 0xFFFFFFFFu;
         active++;
     }
-    // 24 initial Relay seeds bridging X=5..10 (всего 30 из 4096 = 99.27% O(0)!)
-    for (uint32_t x = 5; x <= 10; ++x) {
-        for (uint32_t y = 6; y <= 9; ++y) {
-            uint32_t id = flat_idx(x, y, 8);
-            pool[id].flags_role = ROLE_RELAY;
-            pool[id].energy = 0.80f;
-            pool[id].w_lat_lo = (y & 1) ? 0x1AE6E41Cu : 0xE61A1C18u;
-            pool[id].w_lat_hi = 0x16E814ECu;
-            pool[id].w_local_packed = (y & 1) ? 0x00001659u : 0x00001965u;
-            pool[id].active_mask = 0x3Fu;
-            active++;
-        }
-    }
+    // ZERO relays in X=5..8 -> 6/4096 active (99.85% empty O(0) void at step 0!)
     return active;
 }
 
 int main(int argc, char **argv) {
     uint32_t total_steps = 512;
     uint32_t max_clusters = 2048;
+    uint32_t seed = 1337u;
     int verify = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--steps") && i + 1 < argc) total_steps = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max") && i + 1 < argc) max_clusters = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--verify")) verify = 1;
     }
 
@@ -153,7 +145,7 @@ int main(int argc, char **argv) {
     VK_CHECK(vkMapMemory(dev, memStage, 0, poolSz, 0, &pStage));
     VK_CHECK(vkMapMemory(dev, memStats, 0, sizeof(NeuroStats), 0, &pStats));
 
-    uint32_t initActive = seed_initial_brain((NeuroMetaCluster *)pStage);
+    uint32_t initActive = seed_initial_brain((NeuroMetaCluster *)pStage, seed);
     NeuroStats *st = (NeuroStats *)pStats;
     memset(st, 0, sizeof(NeuroStats));
     st->active_count = initActive;
@@ -249,11 +241,12 @@ int main(int argc, char **argv) {
             float in1 = (pat & 2u) ? 1.0f : -1.0f;
             float tgt = (in0 * in1 > 0.0f) ? -0.8f : 0.8f;
 
-            float prog = (float)step / (float)(total_steps > 1 ? total_steps - 1 : 1);
-            // Фаза 1 (0..55%): рост и разводка | Фаза 2 (55..100%): прунинг скелета и затухание LR
-            float lr_now = 0.36f * (1.0f - 0.85f * prog);
-            float g_thr  = (prog < 0.55f) ? 0.60f : 1.50f;
-            float p_thr  = (prog < 0.55f) ? 0.24f : (0.24f + 0.28f * ((prog - 0.55f) / 0.45f));
+            float prog   = (float)step / (float)(total_steps > 1 ? total_steps - 1 : 1);
+            float lr_now = (prog < 0.60f)
+                ? (0.42f - 0.22f * (prog / 0.60f))
+                : (0.20f - 0.15f * ((prog - 0.60f) / 0.40f));
+            float g_thr  = (prog < 0.60f) ? 0.50f : 1.50f;
+            float p_thr  = (prog < 0.60f) ? 0.18f : (0.18f + 0.16f * ((prog - 0.60f) / 0.40f));
 
             NeuroPush pc = {
                 .in0 = in0, .in1 = in1, .target_out = tgt,
@@ -331,10 +324,10 @@ int main(int argc, char **argv) {
             VK_CHECK(vkQueueWaitIdle(queue));
 
             NeuroMetaCluster *snap = (NeuroMetaCluster *)pStage;
-            float y0 = snap[flat_idx(11, 7, 8)].act;
-            float y1 = snap[flat_idx(11, 8, 8)].act;
+            float y0 = snap[flat_idx(9, 7, 8)].act;
+            float y1 = snap[flat_idx(9, 8, 8)].act;
             float y  = 0.5f * (y0 + y1);
-            int ok = ((y > 0.0f) == (targets[p] > 0.0f));
+            int ok   = (fabsf(y) > 0.05f) && ((y > 0.0f) == (targets[p] > 0.0f));
             if (ok) correct++;
             frozen_mae += fabs((double)targets[p] - (double)y);
             printf("  pat(%+.0f,%+.0f) -> out=%+.4f (y0=%+.4f, y1=%+.4f) | tgt=%+.1f | %s\n",
@@ -353,14 +346,25 @@ int main(int argc, char **argv) {
 
         NeuroMetaCluster *out = (NeuroMetaCluster *)pStage;
         uint32_t cnt_act = 0, cnt_axons = 0, cnt_bad = 0;
+        uint32_t layer_cnt[16] = {0}, axons_to_in = 0, axons_internal = 0;
         for (uint32_t i = 0; i < GRID_N; ++i) {
             if (isnan(out[i].act) || isinf(out[i].act) || isnan(out[i].energy)) cnt_bad++;
             if ((out[i].flags_role & 3u) != 0u) {
                 cnt_act++;
-                if (out[i].axon_dst0 < GRID_N) cnt_axons++;
-                if (out[i].axon_dst1 < GRID_N) cnt_axons++;
+                layer_cnt[i & 15u]++;
+                uint32_t dsts[2] = { out[i].axon_dst0, out[i].axon_dst1 };
+                for (int d = 0; d < 2; ++d) {
+                    if (dsts[d] < GRID_N) {
+                        cnt_axons++;
+                        if ((dsts[d] & 15u) == 4u) axons_to_in++;
+                        else axons_internal++;
+                    }
+                }
             }
         }
+        printf("[TOPOLOGY] Layers X4..X9: [%u | %u, %u, %u, %u | %u] | Axons(to_in=%u, internal=%u)\n",
+               layer_cnt[4], layer_cnt[5], layer_cnt[6], layer_cnt[7], layer_cnt[8], layer_cnt[9],
+               axons_to_in, axons_internal);
         printf("[VERIFY] Active=%u (stats=%u) | LongAxons=%u | NaN/Inf=%u | %s\n",
                cnt_act, st->active_count, cnt_axons, cnt_bad,
                (cnt_bad == 0 && cnt_act == st->active_count) ? "100% PASS" : "MISMATCH");

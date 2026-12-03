@@ -18,16 +18,18 @@ layout(std430, binding = 2) coherent  buffer BufStats {
     uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
 } stats;
 layout(std430, binding = 3) readonly  buffer BufAgent {
-    float px, py, heading, speed;
-    float goal_x, goal_y, prev_dist, prev_min_sdf;
-    float prev_cos_goal, baseline_r, last_r, last_td;
-    float eps_steer, eps_thr, err_steer, err_thr;
-    float cur_sens[6];
-    float next_sens[6];
-    float next_px, next_py, next_heading, next_speed;
-    uint  goals_hit, collisions, steps_done, rng_state;
-    uint  traj_count, episode_step, eval_mode, pad0;
-    float reward_accum, dist_accum, min_sdf_accum, pad1;
+    float px, py, pz, yaw;
+    float pitch, speed, goal_x, goal_y;
+    float goal_z, prev_dist, prev_min_sdf, prev_cos_goal;
+    float prev_lC, baseline_r, last_r, last_td;
+    float err_yaw, err_pitch, err_thr, sim_time;
+    float cur_sens[12];
+    float next_sens[12];
+    float next_px, next_py, next_pz, next_yaw;
+    float next_pitch, next_speed, reward_accum, dist_accum;
+    float min_sdf_accum, z_span_accum, pad0, pad1;
+    uint  goals_hit, collisions, dyn_collisions, steps_done;
+    uint  rng_state, traj_count, episode_step, eval_mode;
 } ag;
 
 layout(push_constant) uniform Push {
@@ -104,10 +106,10 @@ void main() {
         return;
     }
 
-    // --- СЕНСОРНАЯ КОРА X=4: 6 НЕПРЕРЫВНЫХ КАНАЛОВ ЛИДАРА И ЦЕЛИ ---
+    // --- 3x3 СЕНСОРНАЯ КОРА X=4 (y∈[6..8], z∈[6..8]) -> 9 3D-КАНАЛОВ ---
     if (role == 2u) {
-        uint ch = uint(gp.y - 6) + uint(gp.z - 7) * 3u;
-        float stim = (ch < 6u) ? ag.cur_sens[ch] : 0.0;
+        uint ch = uint(gp.y - 6) + uint(gp.z - 6) * 3u;
+        float stim = (ch < 9u) ? ag.cur_sens[ch] : 0.0;
         c.act = stim;
         c.trace = 0.85 * c.trace + 0.15 * abs(stim);
         if (pc.subtick == 6u) {
@@ -120,11 +122,13 @@ void main() {
         return;
     }
 
-    // --- SUBTICK 6: ДОФАМИНОВЫЙ ОТКЛИК (сохраняет точный act(S_t) для neuro_morpho!) ---
+    // --- SUBTICK 6: 3-ОСЕВОЙ ДОФАМИНОВЫЙ DFA (Yaw + Pitch + Throttle) ---
     if (pc.subtick == 6u) {
         float new_err;
         if (role == 3u) {
-            new_err = (gp.y == 7) ? ag.err_steer : ag.err_thr;
+            if      (gp.y == 6) new_err = ag.err_yaw;
+            else if (gp.y == 7) new_err = ag.err_pitch;
+            else                new_err = ag.err_thr;
             atomicAdd(stats.err_accum_q16, uint(clamp(abs(ag.last_td), 0.0, 4.0) * 65536.0));
             atomicAdd(stats.err_samples, 1u);
         } else {
@@ -135,19 +139,19 @@ void main() {
             float e4 = readNbrErr(gp, lp, ivec3(1,  0, -1));
             float e5 = readNbrErr(gp, lp, ivec3(2,  0,  0));
 
-            // 4-канальный Дофаминовый DFA напрямую от руля (70%) и тяги (30%)
-            float sA = ((c.seed_hash & 1u) != 0u) ? ag.err_steer : -ag.err_steer;
-            float sB = ((c.seed_hash & 2u) != 0u) ? ag.err_steer : -ag.err_steer;
-            float tA = ((c.seed_hash & 4u) != 0u) ? ag.err_thr   : -ag.err_thr;
-            float tB = ((c.seed_hash & 8u) != 0u) ? ag.err_thr   : -ag.err_thr;
-            float dfa = 0.35 * (sA + sB) + 0.15 * (tA + tB);
+            float yA = ((c.seed_hash &  1u) != 0u) ? ag.err_yaw   : -ag.err_yaw;
+            float yB = ((c.seed_hash &  2u) != 0u) ? ag.err_yaw   : -ag.err_yaw;
+            float pA = ((c.seed_hash &  4u) != 0u) ? ag.err_pitch : -ag.err_pitch;
+            float pB = ((c.seed_hash &  8u) != 0u) ? ag.err_pitch : -ag.err_pitch;
+            float tA = ((c.seed_hash & 16u) != 0u) ? ag.err_thr   : -ag.err_thr;
+            float tB = ((c.seed_hash & 32u) != 0u) ? ag.err_thr   : -ag.err_thr;
+            float dfa = 0.225 * (yA + yB) + 0.195 * (pA + pB) + 0.08 * (tA + tB);
             float back_err = e0 * 0.45 + (e1 + e2 + e3 + e4 + e5) * 0.11;
             float combined = 0.35 * back_err + 0.65 * dfa;
             float deriv = (c.act > 0.01) ? max(1.0 - c.act * c.act, 0.25) : 0.10;
             new_err = clamp(combined * deriv, -2.0, 2.0);
         }
 
-        // Информационный трекер обновляется 1 раз за шаг физики
         c.morph_x = 0.95 * c.morph_x + 0.05 * c.act;
         c.morph_y = 0.95 * c.morph_y + 0.05 * abs(c.act - c.morph_x);
         c.morph_z = abs(new_err);
@@ -157,7 +161,7 @@ void main() {
         return;
     }
 
-    // --- SUBTICK 0..5: ЧИСТОЕ ZERO-MULTIPLY BITNET РАСПРОСТРАНЕНИЕ ПО 3D DAG ---
+    // --- SUBTICK 0..5: ZERO-MULTIPLY BITNET 3D DAG ---
     float a0 = readNbrAct(gp, lp, ivec3(-1,  0,  0));
     float a1 = readNbrAct(gp, lp, ivec3(-1, -1,  0));
     float a2 = readNbrAct(gp, lp, ivec3(-1,  1,  0));

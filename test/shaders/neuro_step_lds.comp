@@ -7,7 +7,7 @@ struct NeuroMetaCluster {
     float act, trace, pred_err, energy;
     uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
     uint  axon_dst1;
-    float morph_x, morph_y, morph_z;
+    float morph_x, morph_y, morph_z; // morph_x = EMA mean(act), morph_y = EMA |act - mean| (info!)
     uint  flags_role, active_mask, seed_hash, crc32c;
 };
 
@@ -95,42 +95,31 @@ void main() {
     }
 
     if (role == 2u) {
-        float stim = 0.0;
-        if      (gp.y == 6) stim = pc.in0;
-        else if (gp.y == 7) stim = pc.in1;
-        else if (gp.y == 8) stim =  1.0;
-        else                stim = -1.0;
-
+        // 100% живые сенсоры без констант-паразитов: y=6,8 -> in0; y=7,9 -> in1
+        float stim = ((gp.y & 1) == 0) ? pc.in0 : pc.in1;
         c.act = stim;
-        c.trace = 0.8 * c.trace + 0.2 * abs(stim);
+        c.trace = 0.85 * c.trace + 0.15 * abs(stim);
+        c.morph_x = 0.92 * c.morph_x + 0.08 * stim;
+        c.morph_y = 0.92 * c.morph_y + 0.08 * abs(stim - c.morph_x);
         c.pred_err = 0.0;
         c.energy = 1.0;
         PoolOut[idx] = c;
         return;
     }
 
-    float a0, a1, a2, a3, a4, a5;
-    if (role == 3u) {
-        // Дендритное дерево выхода X=9: собирает 6 точек из коры X=8 и X=7
-        a0 = PoolIn[flatIdx(gp + ivec3(-1,  0,  0))].act;
-        a1 = PoolIn[flatIdx(gp + ivec3(-1, -1,  0))].act;
-        a2 = PoolIn[flatIdx(gp + ivec3(-1,  1,  0))].act;
-        a3 = PoolIn[flatIdx(gp + ivec3(-1,  0, -1))].act;
-        a4 = PoolIn[flatIdx(gp + ivec3(-1,  0,  1))].act;
-        a5 = PoolIn[flatIdx(gp + ivec3(-2,  0,  0))].act;
-    } else {
-        a0 = readNbrAct(gp, lp, ivec3(-1, 0, 0));
-        a1 = readNbrAct(gp, lp, ivec3( 1, 0, 0));
-        a2 = readNbrAct(gp, lp, ivec3( 0,-1, 0));
-        a3 = readNbrAct(gp, lp, ivec3( 0, 1, 0));
-        a4 = readNbrAct(gp, lp, ivec3( 0, 0,-1));
-        a5 = readNbrAct(gp, lp, ivec3( 0, 0, 1));
-    }
+    // Строго направленный 3D DAG (dx < 0) -> 0 рекуррентных защёлок, устаканивание за 5 тиков!
+    float a0 = readNbrAct(gp, lp, ivec3(-1,  0,  0));
+    float a1 = readNbrAct(gp, lp, ivec3(-1, -1,  0));
+    float a2 = readNbrAct(gp, lp, ivec3(-1,  1,  0));
+    float a3 = readNbrAct(gp, lp, ivec3(-1,  0, -1));
+    float a4 = readNbrAct(gp, lp, ivec3(-1,  0,  1));
+    float a5 = readNbrAct(gp, lp, ivec3(-2,  0,  0));
     float ax0 = (c.axon_dst0 < 4096u) ? PoolIn[c.axon_dst0].act : 0.0;
     float ax1 = (c.axon_dst1 < 4096u) ? PoolIn[c.axon_dst1].act : 0.0;
 
-    // Встроенный тернарный порог из свободных битов flags_role[3:2] (0 FP mul!)
-    float biasVal = (biasTq == 1u) ? 0.75 : ((biasTq == 2u) ? -0.75 : 0.0);
+    // Встроенный тернарный bias (релеи ±0.85 для 1-hot углов XOR, выходы ±0.50 для чистого порога)
+    float biasMag = (role == 3u) ? 0.50 : 0.85;
+    float biasVal = (biasTq == 1u) ? biasMag : ((biasTq == 2u) ? -biasMag : 0.0);
 
     float sum = biasVal;
     sum += ternaryAdd(c.w_local_packed, 0, a0);
@@ -142,22 +131,14 @@ void main() {
     sum += ternaryAdd(c.w_local_packed, 6, ax0);
     sum += ternaryAdd(c.w_local_packed, 7, ax1);
 
-    // Релеи: биологический однополярный спайк [0, 1] (ломает нечётную симметрию XOR!)
-    // Выход: знаковый tanh [-1, +1] под таргеты -0.8 / +0.8
-    float rawAct = (role == 3u) ? tanh(sum * 0.75) : tanh(max(0.0, sum) * 0.90);
-    float new_act = 0.15 * c.act + 0.85 * rawAct;
+    float rawAct = (role == 3u) ? tanh(sum * 0.80) : tanh(max(0.0, sum) * 0.90);
+    float new_act = 0.10 * c.act + 0.90 * rawAct;
     if (isnan(new_act) || isinf(new_act)) {
         new_act = 0.0;
         atomicAdd(stats.nan_count, 1u);
     }
 
-    float e0 = readNbrErr(gp, lp, ivec3(-1, 0, 0));
-    float e1 = readNbrErr(gp, lp, ivec3( 1, 0, 0));
-    float e2 = readNbrErr(gp, lp, ivec3( 0,-1, 0));
-    float e3 = readNbrErr(gp, lp, ivec3( 0, 1, 0));
-    float e4 = readNbrErr(gp, lp, ivec3( 0, 0,-1));
-    float e5 = readNbrErr(gp, lp, ivec3( 0, 0, 1));
-
+    // Двойственный downstream-обход ошибок (dx > 0) + DFA
     float new_err;
     if (role == 3u) {
         new_err = pc.target_out - new_act;
@@ -166,19 +147,29 @@ void main() {
             atomicAdd(stats.err_samples, 1u);
         }
     } else {
-        float outErr = 0.5 * (PoolIn[flatIdx(ivec3(9, 7, 8))].pred_err +
-                              PoolIn[flatIdx(ivec3(9, 8, 8))].pred_err);
-        float fbSign = ((c.seed_hash & 1u) != 0u) ? 1.0 : -1.0;
-        float back_err = e1 * 0.65 + (e0 + e2 + e3 + e4 + e5) * 0.07;
-        float combined = 0.35 * back_err + 0.65 * (fbSign * outErr);
-        // Leaky derivative: не даёт уснувшим релеям умереть навсегда
-        float deriv = (sum > 0.0) ? max(1.0 - rawAct * rawAct, 0.25) : 0.10;
+        float e0 = readNbrErr(gp, lp, ivec3(1,  0,  0));
+        float e1 = readNbrErr(gp, lp, ivec3(1,  1,  0));
+        float e2 = readNbrErr(gp, lp, ivec3(1, -1,  0));
+        float e3 = readNbrErr(gp, lp, ivec3(1,  0,  1));
+        float e4 = readNbrErr(gp, lp, ivec3(1,  0, -1));
+        float e5 = readNbrErr(gp, lp, ivec3(2,  0,  0));
+
+        float y0Err = PoolIn[flatIdx(ivec3(9, 7, 8))].pred_err;
+        float y1Err = PoolIn[flatIdx(ivec3(9, 8, 8))].pred_err;
+        float dfa = (((c.seed_hash & 1u) != 0u) ? y0Err : -y0Err) * 0.5
+                  + (((c.seed_hash & 2u) != 0u) ? y1Err : -y1Err) * 0.5;
+        float back_err = e0 * 0.45 + (e1 + e2 + e3 + e4 + e5) * 0.11;
+        float combined = 0.45 * back_err + 0.55 * dfa;
+        float deriv = (sum > 0.0) ? max(1.0 - rawAct * rawAct, 0.25) : 0.08;
         new_err = clamp(combined * deriv, -2.0, 2.0);
     }
 
-    c.morph_x = abs(e1) - abs(e0) + 0.15;
-    c.morph_y = abs(e3) - abs(e2);
-    c.morph_z = abs(e5) - abs(e4);
+    // Обновляем информационный трекер на устаканившихся тиках (залипшие константы -> morph_y -> 0!)
+    if ((pc.step_idx & 15u) >= 10u) {
+        c.morph_x = 0.90 * c.morph_x + 0.10 * new_act;
+        c.morph_y = 0.90 * c.morph_y + 0.10 * abs(new_act - c.morph_x);
+    }
+    c.morph_z = abs(new_err);
     c.act = new_act;
     c.pred_err = new_err;
     c.trace = 0.85 * c.trace + 0.15 * abs(new_act);

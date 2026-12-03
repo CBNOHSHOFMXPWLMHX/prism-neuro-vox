@@ -1,23 +1,13 @@
 make clean && make all
 
-# 1. Детальный прогон Seed 404 (лидер v0.7) — Focal 35% Stroke + XOR->XNOR Flip
+# 1. Детальный Blind-Seed прогон 3-Bit Parity (10 -> 300 -> pruned, 16384 шага)
 RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 6144 --rec-steps 3072 --flip-steps 4096 \
-  --max 224 --seed 404 --lesion-pct 35 --lesion-mode focal --verify \
-  | tee logs/run_v08_focal_404.csv
+  ./build/prism-neuro-vox --steps 16384 --max 300 --seed 1337 --verify \
+  | tee logs/run_v09_parity3_1337.csv
 
-# 2. 6-сидовый стресс-тест на воспроизводимость Focal 35% Stroke + XNOR Flip
-for S in 1337 101 202 303 404 505; do
+# 2. 6-сидовый стресс-тест на воспроизводимость 8/8 Frozen Eval
+for S in 101 202 303 404 505 1337; do
   RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-    ./build/prism-neuro-vox --steps 6144 --rec-steps 3072 --flip-steps 4096 \
-    --max 224 --seed $S --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
-    | grep -E "LESION|PROBE|TOPOLOGY|VERIFY|V08 SUMMARY"
-done | tee logs/run_v08_focal_6seeds.txt
-
-# 3. Контрольное сравнение: Diffuse 35% Stroke (Seed 404 & 1337)
-for S in 404 1337; do
-  RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-    ./build/prism-neuro-vox --steps 6144 --rec-steps 3072 --flip-steps 4096 \
-    --max 224 --seed $S --lesion-pct 35 --lesion-mode diffuse --quiet-csv --verify \
-    | grep -E "LESION|PROBE|TOPOLOGY|VERIFY|V08 SUMMARY"
-done | tee logs/run_v08_diffuse_check.txt
+    ./build/prism-neuro-vox --steps 16384 --max 300 --seed $S --quiet-csv --verify \
+    | grep -E "PROBE PARITY3|FINAL_PARITY3 SUMMARY|TOPOLOGY|VERIFY|V09 SUMMARY"
+done | tee logs/run_v09_parity3_6seeds.txt

@@ -37,7 +37,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 const vec3 PILLARS[6] = vec3[6](
-    vec3( 0.0,  0.0, 1.75), // Большой центральный столб (ломает линейную навигацию!)
+    vec3( 0.0,  0.0, 1.75),
     vec3(-4.5, -3.5, 1.55),
     vec3( 4.5,  3.5, 1.55),
     vec3(-4.2,  4.2, 1.45),
@@ -62,7 +62,6 @@ uint nextRng(inout uint s) {
 }
 
 float randSym(inout uint s) {
-    // [-1.0, +1.0]
     return float(nextRng(s) & 0xFFFFu) * (2.0 / 65535.0) - 1.0;
 }
 
@@ -84,7 +83,6 @@ vec2 sdfGrad(vec2 p) {
     return (l > 1e-5) ? (g / l) : vec2(1.0, 0.0);
 }
 
-// 16-шаговый Sphere-Tracing луч лидара (дальность 6.5 юнитов -> [-1 близко .. +1 чисто])
 float castLidar(vec2 ro, float ang) {
     vec2 rd = vec2(cos(ang), sin(ang));
     float t = 0.45;
@@ -98,19 +96,18 @@ float castLidar(vec2 ro, float ang) {
 }
 
 void computeSensors(vec2 p, float h, vec2 g, out float s[6]) {
-    float lL = castLidar(p, h + 0.65); // Левый луч (+37°)
-    float lC = castLidar(p, h);        // Центральный луч (0°)
-    float lR = castLidar(p, h - 0.65); // Правый луч (-37°)
+    float lL = castLidar(p, h + 0.65);
+    float lC = castLidar(p, h);
+    float lR = castLidar(p, h - 0.65);
     vec2 toG = g - p;
-    float angG = atan(toG.y, toG.x);
-    float rel = angG - h;
+    float rel = atan(toG.y, toG.x) - h;
 
     s[0] = lL;
     s[1] = lC;
     s[2] = lR;
-    s[3] = sin(rel);                       // +1 цель слева, -1 цель справа
-    s[4] = cos(rel);                       // +1 цель прямо, -1 сзади
-    s[5] = clamp(lL - lR, -1.0, 1.0);      // Градиент свободного пространства
+    s[3] = sin(rel);
+    s[4] = cos(rel);
+    s[5] = clamp(lL - lR, -1.0, 1.0);
 }
 
 vec2 pickGoal(vec2 p, inout uint rng) {
@@ -131,7 +128,7 @@ void main() {
         float h = pc.start_h;
         vec2 g = pickGoal(p, rng);
 
-        ag.px = p.x; ag.py = p.y; ag.heading = h; ag.speed = 0.22;
+        ag.px = p.x; ag.py = p.y; ag.heading = h; ag.speed = 0.24;
         ag.goal_x = g.x; ag.goal_y = g.y;
         ag.prev_dist = length(g - p);
         ag.prev_min_sdf = arenaSdf(p);
@@ -152,20 +149,23 @@ void main() {
         return;
     }
 
-    // --- PHASE 1: ЧТЕНИЕ МОТОРНОЙ КОРЫ X=9 + SDF ФИЗИКА + ЧИСТЫЙ ДОФАМИН ---
+    // --- PHASE 1: ФИЗИКА + ANTI-SPIN LOOMING DOPAMINE ---
     if (pc.phase == 1u) {
-        // y=7 пара -> Руль (steer), y=8 пара -> Тяга (thr)
         float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
         float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
 
-        float epsS = (pc.eval_mode == 0u) ? (randSym(rng) * pc.eps_scale) : 0.0;
-        float epsT = (pc.eval_mode == 0u) ? (randSym(rng) * pc.eps_scale) : 0.0;
+        float uS = (pc.eval_mode == 0u) ? randSym(rng) : 0.0;
+        float uT = (pc.eval_mode == 0u) ? randSym(rng) : 0.0;
 
-        float steer = clamp(steerRaw + epsS, -1.0, 1.0);
-        float thr   = clamp(thrRaw   + epsT, -1.0, 1.0);
+        float steer = clamp(steerRaw + uS * pc.eps_scale, -1.0, 1.0);
+        float thr   = clamp(thrRaw   + uT * pc.eps_scale, -1.0, 1.0);
+        // Точная фактическая дельта после clamp -> 0 смещения в насыщении!
+        float actual_dS = steer - steerRaw;
+        float actual_dT = thr   - thrRaw;
 
-        float nh = ag.heading + 0.28 * steer;
-        float nv = 0.23 + 0.14 * thr; // [0.09 .. 0.37] юнитов/шаг
+        // Чуть более плавный радиус разворота + крейсерская тяга (убивает волчок на месте!)
+        float nh = ag.heading + 0.22 * steer;
+        float nv = 0.24 + 0.12 * thr; // [0.12 .. 0.36]
         vec2  np = vec2(ag.px, ag.py) + vec2(cos(nh), sin(nh)) * nv;
         float nsdf = arenaSdf(np);
 
@@ -175,7 +175,6 @@ void main() {
             crashed = 1.0;
             eventCode = -1.0;
             ag.collisions++;
-            // Мягкий отскок по нормали SDF, чтобы агент не застревал внутри стены
             vec2 grad = sdfGrad(np);
             np += grad * (0.65 - nsdf);
             np = clamp(np, vec2(-9.3), vec2(9.3));
@@ -189,7 +188,7 @@ void main() {
         float ncos = cos(atan(toG.y, toG.x) - nh);
 
         float hitGoal = 0.0;
-        if (ndist < 1.30) {
+        if (ndist < 1.35) {
             hitGoal = 1.0;
             eventCode = 1.0;
             ag.goals_hit++;
@@ -198,29 +197,44 @@ void main() {
             ag.goal_y = g.y;
         }
 
-        // ЧИСТЫЙ ФИЗИЧЕСКИЙ ДОФАМИН (0 учительских меток: только прогресс, выравнивание и ноцицепция!)
-        float progress   = clamp((ag.prev_dist - ndist) / 0.37, -1.0, 1.0);
-        float alignDelta = clamp((ncos - ag.prev_cos_goal) * 3.5, -1.0, 1.0);
-        float clearDelta = clamp((nsdf - ag.prev_min_sdf) * 2.5, -1.0, 1.0);
-        float painUrg    = smoothstep(2.1, 0.65, ag.prev_min_sdf);
+        // Считаем новые сенсоры сразу -> получаем физическую разгрузку переднего луча (Looming Reflex!)
+        float ns[6];
+        computeSensors(np, nh, g, ns);
+        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
 
-        float r = (1.0 - 0.65 * painUrg) * (1.35 * progress + 1.15 * alignDelta)
-                + (0.35 + 2.15 * painUrg) * clearDelta
-                + 3.5 * hitGoal
-                - 2.4 * crashed;
+        float prevLC  = ag.cur_sens[1];
+        float newLC   = ns[1];
+        float loomUrg = smoothstep(0.35, -0.55, prevLC);
+        float painUrg = max(smoothstep(1.90, 0.55, ag.prev_min_sdf), loomUrg);
+
+        float progress   = clamp((ag.prev_dist - ndist) / 0.36, -1.0, 1.0);
+        float alignDelta = clamp((ncos - ag.prev_cos_goal) * 3.8, -1.0, 1.0);
+        float clearDelta = clamp((nsdf - ag.prev_min_sdf) * 3.0, -1.0, 1.0);
+        float loomRelief = clamp((newLC - prevLC) * 2.2, -1.0, 1.0);
+
+        // Анти-спин: кружение на месте даёт -0.34, движение к маяку -> +1.53, уход от столба -> мгновенный дофамин!
+        float spinPenalty = 0.20 * steer * steer;
+        float livingCost  = 0.18;
+
+        float r = (1.0 - 0.55 * painUrg) * (1.65 * progress + 1.25 * alignDelta + 0.35 * ncos)
+                + painUrg * (1.60 * clearDelta + 1.35 * loomRelief - 0.45)
+                + 4.50 * hitGoal
+                - 1.65 * crashed
+                - spinPenalty
+                - livingCost;
 
         float td = clamp(r - ag.baseline_r, -1.8, 1.8);
         if (pc.eval_mode == 0u) {
-            ag.baseline_r = 0.90 * ag.baseline_r + 0.10 * clamp(r, -1.2, 1.2);
+            ag.baseline_r = 0.90 * ag.baseline_r + 0.10 * clamp(r, -1.5, 2.0);
         }
 
-        // Three-Factor Exploratory Credit Assignment: td * eps
-        float invEps = (pc.eps_scale > 0.05) ? (1.0 / (pc.eps_scale * pc.eps_scale)) : 0.0;
-        ag.err_steer = (pc.eval_mode == 0u) ? clamp(td * epsS * invEps * 0.65, -1.8, 1.8) : 0.0;
-        ag.err_thr   = (pc.eval_mode == 0u) ? clamp(td * epsT * invEps * 0.50, -1.8, 1.8) : 0.0;
+        // Постоянная дисперсия градиента на любом eps_scale (0 взрывов 1/eps^2!)
+        float normEps = max(pc.eps_scale, 0.14);
+        ag.err_steer = (pc.eval_mode == 0u) ? clamp(td * (actual_dS / normEps) * 1.15, -1.8, 1.8) : 0.0;
+        ag.err_thr   = (pc.eval_mode == 0u) ? clamp(td * (actual_dT / normEps) * 0.85, -1.8, 1.8) : 0.0;
 
-        ag.eps_steer = epsS;
-        ag.eps_thr   = epsT;
+        ag.eps_steer = actual_dS;
+        ag.eps_thr   = actual_dT;
         ag.last_r    = r;
         ag.last_td   = td;
         ag.reward_accum  += r;
@@ -232,11 +246,6 @@ void main() {
         ag.next_heading = nh;
         ag.next_speed = nv;
 
-        float ns[6];
-        computeSensors(np, nh, g, ns);
-        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
-
-        // Запись траектории в VRAM во время Frozen Eval для 1080p карты арены
         if (pc.eval_mode != 0u && ag.traj_count < 1024u) {
             Traj[ag.traj_count] = vec4(np.x, np.y, float(pc.ep_id), eventCode);
             ag.traj_count++;

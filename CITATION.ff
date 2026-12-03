@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use PRISM-NEURO-VOX in research or engineering, please cite it using this metadata."
+title: "PRISM-NEURO-VOX: Zero-Multiply, Self-Growing 3D Ternary Neural Tissue on Bare-Metal Vulkan"
+type: software
+authors:
+  - name: "CBNOHSHOFMXPWLMHX"
+    email: "cfcfjcvgz32@gmail.com"
+repository-code: "https://github.com/CBNOHSHOFMXPWLMHX/prism-neuro-vox"
+doi: 10.5281/zenodo.24798838
+version: "3.3.1"
+date-released: "2026-12-03"
+license: AGPL-3.0-only

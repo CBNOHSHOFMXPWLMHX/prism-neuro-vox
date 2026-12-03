@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include "neuro_vox.h"
+#include "neuro-vox.h"
 
 #ifndef SHADER_DIR
 #define SHADER_DIR "build"
@@ -19,9 +19,10 @@
 typedef struct {
     uint32_t goals;
     uint32_t collisions;
+    uint32_t dyn_collisions;
     double   avg_reward;
     double   avg_sdf;
-} ArenaEval;
+} ArenaEval3D;
 
 typedef struct {
     uint32_t idx;
@@ -171,7 +172,6 @@ static void write_png_chunk(FILE *f, const char type[4], const uint8_t *data, ui
 static int write_png_rgb24(const char *path, const uint32_t *rgba, uint32_t w, uint32_t h) {
     FILE *f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path); return 0; }
-
     size_t row_bytes = 1u + (size_t)w * 3u;
     size_t raw_len   = (size_t)h * row_bytes;
     uint8_t *raw = (uint8_t *)malloc(raw_len);
@@ -195,8 +195,7 @@ static int write_png_rgb24(const char *path, const uint32_t *rgba, uint32_t w, u
     if (!idat) { free(raw); fclose(f); return 0; }
 
     size_t p = 0u, off = 0u;
-    idat[p++] = 0x78u;
-    idat[p++] = 0x01u;
+    idat[p++] = 0x78u; idat[p++] = 0x01u;
     while (off < raw_len) {
         size_t blk = raw_len - off;
         if (blk > 65535u) blk = 65535u;
@@ -224,7 +223,7 @@ static int write_png_rgb24(const char *path, const uint32_t *rgba, uint32_t w, u
     return 1;
 }
 
-// --- Reusable 1080p LDS Brain Render Context (~10 ms/frame directly from GDDR3 PoolA) ---
+// --- Reusable 1080p LDS Brain Renderer (untouched neuro_render_lds.spv!) ---
 static void render_ctx_init(RenderCtx *r, VkCtx *ctx, VkPhysicalDevice pd) {
     memset(r, 0, sizeof(*r));
     r->fbSz = (VkDeviceSize)RENDER_W * (VkDeviceSize)RENDER_H * sizeof(uint32_t);
@@ -287,7 +286,7 @@ static void render_brain_frame(RenderCtx *r, VkCtx *ctx, const char *png_path,
                                float yaw_deg, float pitch_deg, float cam_dist) {
     const float deg2rad = 3.14159265f / 180.0f;
     float yr = yaw_deg * deg2rad, pr = pitch_deg * deg2rad;
-    float tgt[3] = { 6.9f, 7.6f, 7.9f };
+    float tgt[3] = { 6.9f, 7.6f, 7.6f };
     float eye[3] = {
         tgt[0] + sinf(yr) * cosf(pr) * cam_dist,
         tgt[1] + sinf(pr) * cam_dist,
@@ -343,119 +342,189 @@ static void render_brain_frame(RenderCtx *r, VkCtx *ctx, const char *png_path,
     printf("[RENDER BRAIN 1080P] %s -> %s | GPU=%.2f ms | Active=%u\n", ok ? "SAVED" : "FAIL", png_path, gpu_ms, ctx->st->active_count);
 }
 
-// --- Trajectory Forensics + 1080x1080 SDF Arena Map ---
-static void plot_dot(uint32_t *fb, int W, int H, int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b) {
+// --- 3D Trajectory Forensics + 1920x1080 Triple-Panel Flight Telemetry Renderer ---
+static void plot_dot_clip(uint32_t *fb, int W, int H, int x0, int y0, int x1, int y1,
+                          int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b) {
     for (int dy = -rad; dy <= rad; ++dy) {
         int y = cy + dy;
-        if (y < 0 || y >= H) continue;
+        if (y < y0 || y >= y1 || y < 0 || y >= H) continue;
         for (int dx = -rad; dx <= rad; ++dx) {
             int x = cx + dx;
-            if (x < 0 || x >= W || dx * dx + dy * dy > rad * rad) continue;
+            if (x < x0 || x >= x1 || x < 0 || x >= W || dx * dx + dy * dy > rad * rad) continue;
             fb[y * W + x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
         }
     }
 }
 
-static void plot_ring(uint32_t *fb, int W, int H, int cx, int cy, int r_out, int r_in, uint8_t r, uint8_t g, uint8_t b) {
+static void plot_ring_clip(uint32_t *fb, int W, int H, int x0, int y0, int x1, int y1,
+                           int cx, int cy, int r_out, int r_in, uint8_t r, uint8_t g, uint8_t b) {
     for (int dy = -r_out; dy <= r_out; ++dy) {
         int y = cy + dy;
-        if (y < 0 || y >= H) continue;
+        if (y < y0 || y >= y1 || y < 0 || y >= H) continue;
         for (int dx = -r_out; dx <= r_out; ++dx) {
             int x = cx + dx;
             int d2 = dx * dx + dy * dy;
-            if (x < 0 || x >= W || d2 > r_out * r_out || d2 < r_in * r_in) continue;
+            if (x < x0 || x >= x1 || x < 0 || x >= W || d2 > r_out * r_out || d2 < r_in * r_in) continue;
             fb[y * W + x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
         }
     }
 }
 
-static void analyze_trajectories(const char *tag, const float *traj, uint32_t count) {
-    printf("[%s TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):\n", tag);
-    for (int ep = 0; ep < 4; ++ep) {
-        uint32_t pts = 0, goals = 0, cols = 0, slalom_pts = 0;
-        float path_len = 0.0f, turn_rad = 0.0f;
-        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
-        float px0 = 0.0f, py0 = 0.0f, prev_ang = 0.0f;
-        int has_prev = 0, has_ang = 0;
+static void plot_line_clip(uint32_t *fb, int W, int H, int x0, int y0, int x1, int y1,
+                           int ax, int ay, int bx, int by, int rad, uint8_t r, uint8_t g, uint8_t b) {
+    int dx = abs(bx - ax), dy = abs(by - ay);
+    int steps = (dx > dy ? dx : dy);
+    if (steps < 1) steps = 1;
+    if (steps > 400) steps = 400;
+    for (int s = 0; s <= steps; ++s) {
+        float t = (float)s / (float)steps;
+        int lx = (int)(ax + (bx - ax) * t);
+        int ly = (int)(ay + (by - ay) * t);
+        plot_dot_clip(fb, W, H, x0, y0, x1, y1, lx, ly, rad, r, g, b);
+    }
+}
+
+static void proj_3d_iso(float x, float y, float z, int *sx, int *sy) {
+    // 3/4 3D Perspective projection into Right-Top Panel [1080..1920, 0..600]
+    const float yaw = 0.62f, pitch = 0.44f;
+    float cy = cosf(yaw), sy_a = sinf(yaw);
+    float cp = cosf(pitch), sp = sinf(pitch);
+    float rx =  x * cy - y * sy_a;
+    float ry =  x * sy_a + y * cy;
+    float rz =  z;
+    float vy =  ry * cp - rz * sp; // depth into screen
+    float vz =  ry * sp + rz * cp; // screen up
+    float dist = 28.0f + vy;
+    float scale = 590.0f / (dist > 4.0f ? dist : 4.0f);
+    *sx = 1500 + (int)(rx * scale);
+    *sy =  315 - (int)(vz * scale);
+}
+
+static void analyze_trajectories_3d(const char *tag, const float *traj, uint32_t count) {
+    printf("[%s 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):\n", tag);
+    for (uint32_t ep = 0; ep < 4u; ++ep) {
+        uint32_t pts = 0, goals = 0, cols_stat = 0, cols_dyn = 0, slalom_pts = 0;
+        float path3d = 0.0f, turn_rad = 0.0f;
+        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f, minz = 1e9f, maxz = -1e9f;
+        float px0 = 0.0f, py0 = 0.0f, pz0 = 0.0f;
+        float vx0 = 0.0f, vy0 = 0.0f, vz0 = 0.0f;
+        int has_prev = 0, has_dir = 0;
 
         for (uint32_t i = 0; i < count; ++i) {
-            if ((((int)traj[i * 4u + 2u]) & 3) != ep) continue;
-            float wx = traj[i * 4u + 0u], wy = traj[i * 4u + 1u], ev = traj[i * 4u + 3u];
+            uint32_t code = (uint32_t)(traj[i * 4u + 3u] + 0.5f);
+            if ((code & 3u) != ep) continue;
+            uint32_t ev = code & 48u;
+            float wx = traj[i * 4u + 0u], wy = traj[i * 4u + 1u], wz = traj[i * 4u + 2u];
             if (wx < minx) minx = wx;
             if (wx > maxx) maxx = wx;
             if (wy < miny) miny = wy;
             if (wy > maxy) maxy = wy;
-            if (ev >  0.5f) goals++;
-            if (ev < -0.5f) cols++;
+            if (wz < minz) minz = wz;
+            if (wz > maxz) maxz = wz;
+            if      (ev == 16u) goals++;
+            else if (ev == 32u) cols_stat++;
+            else if (ev == 48u) cols_dyn++;
 
             float rc = sqrtf(wx * wx + wy * wy);
-            if (rc >= 1.85f && rc <= 3.30f && ev >= -0.5f) slalom_pts++;
+            if (rc >= 1.65f && rc <= 3.30f && ev < 32u) slalom_pts++;
 
             if (has_prev) {
-                float dx = wx - px0, dy = wy - py0;
-                float ds = sqrtf(dx * dx + dy * dy);
-                path_len += ds;
+                float dx = wx - px0, dy = wy - py0, dz = wz - pz0;
+                float ds = sqrtf(dx * dx + dy * dy + dz * dz);
+                path3d += ds;
                 if (ds > 0.02f) {
-                    float ang = atan2f(dy, dx);
-                    if (has_ang) {
-                        float da = ang - prev_ang;
-                        while (da >  3.14159265f) da -= 6.2831853f;
-                        while (da < -3.14159265f) da += 6.2831853f;
-                        turn_rad += fabsf(da);
+                    float nx = dx / ds, ny = dy / ds, nz = dz / ds;
+                    if (has_dir) {
+                        float dot = fmaxf(-1.0f, fminf(1.0f, nx * vx0 + ny * vy0 + nz * vz0));
+                        turn_rad += acosf(dot);
                     }
-                    prev_ang = ang;
-                    has_ang = 1;
+                    vx0 = nx; vy0 = ny; vz0 = nz; has_dir = 1;
                 }
             }
-            px0 = wx; py0 = wy; has_prev = 1;
+            px0 = wx; py0 = wy; pz0 = wz; has_prev = 1;
             pts++;
         }
 
-        float box_area = (pts > 0) ? ((maxx - minx) * (maxy - miny)) : 0.0f;
-        const char *verdict = "DRIFTER";
-        if      (goals >= 2 && cols <= 3 && slalom_pts >= 4) verdict = "SLALOM_NAV";
-        else if (goals >= 1 && cols <= 5)                    verdict = "NAVIGATOR";
-        else if (box_area < 28.0f && turn_rad > 14.0f)       verdict = "SPIN_TRAP";
-        else if (cols >= 12)                                 verdict = "WALL_GRINDER";
-        else if (box_area > 90.0f && cols <= 4)              verdict = "EXPLORER";
+        uint32_t cols = cols_stat + cols_dyn;
+        float z_span = (pts > 0) ? (maxz - minz) : 0.0f;
+        float vol3d  = (pts > 0) ? ((maxx - minx) * (maxy - miny) * z_span) : 0.0f;
 
-        printf("  ep%d: Goals=%2u | Cols=%2u | Path=%5.1f | BoxArea=%5.1f | Turn=%.1f rad | CenterSlalom=%2u | -> %s\n",
-               ep, goals, cols, path_len, box_area, turn_rad, slalom_pts, verdict);
+        const char *verdict = "3D_DRIFTER";
+        if      (goals >= 3 && cols <= 5  && z_span >= 3.5f) verdict = "3D_ACE_PILOT";
+        else if (goals >= 2 && cols <= 10 && z_span >= 2.5f) verdict = "3D_SLALOM";
+        else if (goals >= 1 && cols <= 10)                   verdict = "3D_NAVIGATOR";
+        else if (vol3d < 120.0f && turn_rad > 14.0f)         verdict = "SPIN_TRAP";
+        else if (cols >= 18)                                 verdict = "WALL_GRINDER";
+        else if (z_span < 1.2f)                              verdict = "2D_FLAT_FLYER";
+        else if (vol3d > 600.0f && cols <= 6)                verdict = "3D_EXPLORER";
+
+        printf("  ep%u: Goals=%2u | Cols=%2u(S:%2u,D:%2u) | Path3D=%5.1f | ZSpan=%4.1f | Vol3D=%6.0f | Slalom=%2u | -> %s\n",
+               ep, goals, cols, cols_stat, cols_dyn, path3d, z_span, vol3d, slalom_pts, verdict);
     }
 }
 
-static void render_arena_map_png(const char *path, const float *traj, uint32_t count) {
-    const int W = 1080, H = 1080;
-    const float pillars[6][3] = {
-        { 0.0f,  0.0f, 1.75f}, {-4.5f, -3.5f, 1.55f}, { 4.5f,  3.5f, 1.55f},
-        {-4.2f,  4.2f, 1.45f}, { 4.2f, -4.2f, 1.45f}, { 0.0f, -6.2f, 1.20f}
+static void render_arena_3d_png(const char *path, const float *traj, uint32_t count) {
+    const int W = 1920, H = 1080;
+    const float goals3d[10][3] = {
+        { 7.2f,  7.2f,  3.5f}, {-7.2f, -7.2f, -3.5f}, {-7.2f,  7.2f, -3.2f}, { 7.2f, -7.2f,  3.2f},
+        { 0.0f,  7.4f,  3.6f}, { 0.0f, -7.4f, -3.6f}, { 7.5f,  0.0f, -3.0f}, {-7.5f,  0.0f,  3.0f},
+        { 4.0f, -3.8f,  3.8f}, {-4.0f,  3.8f, -3.8f}
     };
-    const float goal_spots[8][2] = {
-        { 7.2f,  7.2f}, {-7.2f, -7.2f}, {-7.2f,  7.2f}, { 7.2f, -7.2f},
-        { 0.0f,  6.8f}, { 7.6f,  0.0f}, {-7.6f,  0.0f}, { 3.2f, -7.6f}
-    };
+    const float vpil[3][3] = { {0.0f, 0.0f, 1.55f}, {-5.0f, -4.4f, 1.40f}, {5.0f, 4.4f, 1.40f} };
+
     uint32_t *fb = (uint32_t *)malloc((size_t)W * (size_t)H * sizeof(uint32_t));
     if (!fb) return;
 
+    // 1. Фон панелей: Left [0..1080] = Top-Down XY, Right-Top [1080..1920, 0..600] = 3D Iso, Right-Bot [1080..1920, 600..1080] = Side XZ
     for (int y = 0; y < H; ++y) {
-        float wy = ((float)(H - 1 - y) / (float)(H - 1) * 2.0f - 1.0f) * 10.8f;
         for (int x = 0; x < W; ++x) {
-            float wx = ((float)x / (float)(W - 1) * 2.0f - 1.0f) * 10.8f;
-            float d = fminf(10.0f - fabsf(wx), 10.0f - fabsf(wy));
-            for (int i = 0; i < 6; ++i) {
-                float dx = wx - pillars[i][0], dy = wy - pillars[i][1];
-                d = fminf(d, sqrtf(dx * dx + dy * dy) - pillars[i][2]);
+            float r = 0.028f, g = 0.042f, b = 0.082f;
+            if (x < 1080) {
+                float wx = ((float)x / 1079.0f * 2.0f - 1.0f) * 10.8f;
+                float wy = ((float)(1079 - y) / 1079.0f * 2.0f - 1.0f) * 10.8f;
+                float d = fminf(10.0f - fabsf(wx), 10.0f - fabsf(wy));
+                for (int i = 0; i < 3; ++i) {
+                    float dx = wx - vpil[i][0], dy = wy - vpil[i][1];
+                    d = fminf(d, sqrtf(dx * dx + dy * dy) - vpil[i][2]);
+                }
+                // Горизонтальные 3D-балки на Z=0 (подсвечиваем фиолетовым полупрозрачным контуром — над ними можно лететь!)
+                float b1x = fmaxf(-7.0f, fminf(1.2f, wx));
+                float db1 = sqrtf((wx - b1x)*(wx - b1x) + (wy - 4.4f)*(wy - 4.4f)) - 1.25f;
+                float b2x = fmaxf(-1.2f, fminf(7.0f, wx));
+                float db2 = sqrtf((wx - b2x)*(wx - b2x) + (wy + 4.4f)*(wy + 4.4f)) - 1.25f;
+                float db = fminf(db1, db2);
+
+                if (d < 0.0f) {
+                    r = 0.16f; g = 0.10f; b = 0.24f;
+                    if (d > -0.15f) { r = 0.95f; g = 0.22f; b = 0.48f; }
+                } else {
+                    if (db < 0.0f) { r += 0.07f; g += 0.04f; b += 0.14f; }
+                    if (fabsf(db) < 0.09f) { r = 0.52f; g = 0.35f; b = 0.95f; }
+                    // Орбиты 2 центральных астероидов (R=4.4 и R=6.3)
+                    float rad0 = sqrtf(wx * wx + wy * wy);
+                    if (fabsf(rad0 - 4.4f) < 0.06f || fabsf(rad0 - 6.3f) < 0.06f) { r += 0.14f; g += 0.07f; b += 0.03f; }
+                    float gx = fabsf(wx - roundf(wx)), gy = fabsf(wy - roundf(wy));
+                    if (gx < 0.03f || gy < 0.03f) { r += 0.018f; g += 0.032f; b += 0.060f; }
+                }
+            } else if (y >= 600) {
+                // Right-Bottom: Side-View XZ Altitude Profile (x ∈ [-10.8, 10.8], z ∈ [-6.6, 6.6])
+                float wx = ((float)(x - 1080) / 839.0f * 2.0f - 1.0f) * 10.8f;
+                float wz = ((float)(1079 - y) / 479.0f * 2.0f - 1.0f) * 6.6f;
+                if (fabsf(wx) > 10.0f || fabsf(wz) > 6.0f) {
+                    r = 0.12f; g = 0.08f; b = 0.18f;
+                    if (fabsf(fabsf(wx) - 10.0f) < 0.14f || fabsf(fabsf(wz) - 6.0f) < 0.14f) { r = 0.90f; g = 0.24f; b = 0.45f; }
+                } else {
+                    if (fabsf(wz) < 0.06f) { r += 0.06f; g += 0.09f; b += 0.16f; } // Горизонт Z=0
+                    if (fabsf(wx) < 1.55f) { r += 0.06f; g += 0.02f; b += 0.06f; } // Тень центр. шпиля
+                    // Сечение 2 воздушных балок на Z=0 (|z| <= 1.25)
+                    if (fabsf(wz) < 1.25f && ((wx > -7.0f && wx < 1.2f) || (wx > -1.2f && wx < 7.0f))) {
+                        r += 0.07f; g += 0.04f; b += 0.14f;
+                    }
+                    float gx = fabsf(wx - roundf(wx)), gz = fabsf(wz - roundf(wz));
+                    if (gx < 0.035f || gz < 0.035f) { r += 0.016f; g += 0.028f; b += 0.055f; }
+                }
             }
-            float r = 0.035f, g = 0.055f, b = 0.105f;
-            if (d < 0.0f) {
-                r = 0.15f; g = 0.11f; b = 0.23f;
-                if (d > -0.14f) { r = 0.95f; g = 0.24f; b = 0.48f; }
-            } else {
-                float ring = 0.5f + 0.5f * cosf(d * 6.28318f);
-                if (ring > 0.96f) { r += 0.045f; g += 0.085f; b += 0.155f; }
-                float gx = fabsf(wx - roundf(wx)), gy = fabsf(wy - roundf(wy));
-                if (gx < 0.03f || gy < 0.03f) { r += 0.02f; g += 0.035f; b += 0.065f; }
-            }
+            if (x == 1080 || (x > 1080 && y == 600)) { r = 0.25f; g = 0.42f; b = 0.68f; }
             uint8_t R = (uint8_t)(fminf(r, 1.0f) * 255.0f);
             uint8_t G = (uint8_t)(fminf(g, 1.0f) * 255.0f);
             uint8_t B = (uint8_t)(fminf(b, 1.0f) * 255.0f);
@@ -463,51 +532,105 @@ static void render_arena_map_png(const char *path, const float *traj, uint32_t c
         }
     }
 
-    for (int g = 0; g < 8; ++g) {
-        int gx = (int)(((goal_spots[g][0] / 10.8f) * 0.5f + 0.5f) * (float)(W - 1));
-        int gy = H - 1 - (int)(((goal_spots[g][1] / 10.8f) * 0.5f + 0.5f) * (float)(H - 1));
-        plot_ring(fb, W, H, gx, gy, 16, 13, 120, 105, 45);
+    // 2. Каркас 3D-куба + шпиль + балки в Right-Top 3D-панели [1080..1920, 0..600]
+    const float cx[8] = {-10, 10, 10,-10,-10, 10, 10,-10};
+    const float cy[8] = {-10,-10, 10, 10,-10,-10, 10, 10};
+    const float cz[8] = { -6, -6, -6, -6,  6,  6,  6,  6};
+    const int edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+    for (int e = 0; e < 12; ++e) {
+        int a = edges[e][0], b = edges[e][1], sx0, sy0, sx1, sy1;
+        proj_3d_iso(cx[a], cy[a], cz[a], &sx0, &sy0);
+        proj_3d_iso(cx[b], cy[b], cz[b], &sx1, &sy1);
+        plot_line_clip(fb, W, H, 1082, 2, 1918, 598, sx0, sy0, sx1, sy1, 1, 65, 95, 145);
+    }
+    // Центральный 3D-шпиль и 2 воздушные балки в 3D-панели
+    int bx0, by0, bx1, by1;
+    proj_3d_iso(0, 0, -6, &bx0, &by0); proj_3d_iso(0, 0, 6, &bx1, &by1);
+    plot_line_clip(fb, W, H, 1082, 2, 1918, 598, bx0, by0, bx1, by1, 3, 185, 55, 105);
+    proj_3d_iso(-7.0f,  4.4f, 0.0f, &bx0, &by0); proj_3d_iso(1.2f,  4.4f, 0.0f, &bx1, &by1);
+    plot_line_clip(fb, W, H, 1082, 2, 1918, 598, bx0, by0, bx1, by1, 3, 120, 85, 220);
+    proj_3d_iso(-1.2f, -4.4f, 0.0f, &bx0, &by0); proj_3d_iso(7.0f, -4.4f, 0.0f, &bx1, &by1);
+    plot_line_clip(fb, W, H, 1082, 2, 1918, 598, bx0, by0, bx1, by1, 3, 120, 85, 220);
+
+    // 10 золотых площадок 3D-маяков на всех трёх проекциях
+    for (int g = 0; g < 10; ++g) {
+        int gx = (int)(((goals3d[g][0] / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+        int gy = 1079 - (int)(((goals3d[g][1] / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+        plot_ring_clip(fb, W, H, 0, 0, 1079, 1080, gx, gy, 14, 11, 125, 105, 42);
+        int ix, iy; proj_3d_iso(goals3d[g][0], goals3d[g][1], goals3d[g][2], &ix, &iy);
+        plot_ring_clip(fb, W, H, 1082, 2, 1918, 598, ix, iy, 8, 6, 130, 110, 45);
+        int sx = 1080 + (int)(((goals3d[g][0] / 10.8f) * 0.5f + 0.5f) * 839.0f);
+        int sz = 1079 - (int)(((goals3d[g][2] /  6.6f) * 0.5f + 0.5f) * 479.0f);
+        plot_ring_clip(fb, W, H, 1082, 602, 1918, 1078, sx, sz, 9, 7, 125, 105, 42);
     }
 
-    const uint8_t epCol[4][3] = { {0, 235, 255}, {40, 255, 140}, {255, 180, 40}, {255, 70, 175} };
+    // 3. Отрисовка 4 цветных 3D-траекторий сразу на ВСЕХ трёх проекциях!
+    const uint8_t epCol[4][3] = { {0, 235, 255}, {40, 255, 140}, {255, 185, 40}, {255, 70, 180} };
     uint32_t ep_step[4] = {0, 0, 0, 0};
 
     for (uint32_t i = 0; i < count; ++i) {
-        float wx = traj[i * 4u + 0u], wy = traj[i * 4u + 1u];
-        int ep = ((int)traj[i * 4u + 2u]) & 3;
-        float ev = traj[i * 4u + 3u];
-        int px = (int)(((wx / 10.8f) * 0.5f + 0.5f) * (float)(W - 1));
-        int py = H - 1 - (int)(((wy / 10.8f) * 0.5f + 0.5f) * (float)(H - 1));
+        float wx = traj[i * 4u + 0u], wy = traj[i * 4u + 1u], wz = traj[i * 4u + 2u];
+        uint32_t code = (uint32_t)(traj[i * 4u + 3u] + 0.5f);
+        uint32_t ep = code & 3u, ev = code & 48u;
 
-        float fade = 0.35f + 0.65f * ((float)ep_step[ep] / 255.0f);
-        uint8_t cr = (uint8_t)(epCol[ep][0] * fade);
-        uint8_t cg = (uint8_t)(epCol[ep][1] * fade);
-        uint8_t cb = (uint8_t)(epCol[ep][2] * fade);
+        // Высота Z модулирует яркость, время — прогресс трека
+        float altFade = 0.55f + 0.45f * ((wz + 6.0f) / 12.0f);
+        float fade = (0.40f + 0.60f * ((float)ep_step[ep] / 255.0f)) * altFade;
+        uint8_t cr = (uint8_t)fminf(255.0f, epCol[ep][0] * fade);
+        uint8_t cg = (uint8_t)fminf(255.0f, epCol[ep][1] * fade);
+        uint8_t cb = (uint8_t)fminf(255.0f, epCol[ep][2] * fade);
 
-        if (ep_step[ep] == 0u) plot_ring(fb, W, H, px, py, 10, 6, 245, 250, 255);
-        if (i > 0u && (((int)traj[(i - 1u) * 4u + 2u]) & 3) == ep) {
-            float pwx = traj[(i - 1u) * 4u + 0u], pwy = traj[(i - 1u) * 4u + 1u];
-            int px0 = (int)(((pwx / 10.8f) * 0.5f + 0.5f) * (float)(W - 1));
-            int py0 = H - 1 - (int)(((pwy / 10.8f) * 0.5f + 0.5f) * (float)(H - 1));
-            for (int s = 0; s <= 12; ++s) {
-                float t = (float)s / 12.0f;
-                int lx = (int)(px0 + (px - px0) * t);
-                int ly = (int)(py0 + (py - py0) * t);
-                plot_dot(fb, W, H, lx, ly, 2, cr, cg, cb);
+        int xy_x = (int)(((wx / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+        int xy_y = 1079 - (int)(((wy / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+        int iso_x, iso_y; proj_3d_iso(wx, wy, wz, &iso_x, &iso_y);
+        int xz_x = 1080 + (int)(((wx / 10.8f) * 0.5f + 0.5f) * 839.0f);
+        int xz_y = 1079 - (int)(((wz /  6.6f) * 0.5f + 0.5f) * 479.0f);
+
+        if (ep_step[ep] == 0u) {
+            plot_ring_clip(fb, W, H, 0, 0, 1079, 1080, xy_x, xy_y, 9, 6, 245, 250, 255);
+            plot_ring_clip(fb, W, H, 1082, 2, 1918, 598, iso_x, iso_y, 6, 4, 245, 250, 255);
+            plot_ring_clip(fb, W, H, 1082, 602, 1918, 1078, xz_x, xz_y, 6, 4, 245, 250, 255);
+        }
+
+        if (i > 0u) {
+            uint32_t pcode = (uint32_t)(traj[(i - 1u) * 4u + 3u] + 0.5f);
+            if ((pcode & 3u) == ep) {
+                float pwx = traj[(i - 1u) * 4u + 0u], pwy = traj[(i - 1u) * 4u + 1u], pwz = traj[(i - 1u) * 4u + 2u];
+                int pxy_x = (int)(((pwx / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+                int pxy_y = 1079 - (int)(((pwy / 10.8f) * 0.5f + 0.5f) * 1079.0f);
+                int piso_x, piso_y; proj_3d_iso(pwx, pwy, pwz, &piso_x, &piso_y);
+                int pxz_x = 1080 + (int)(((pwx / 10.8f) * 0.5f + 0.5f) * 839.0f);
+                int pxz_y = 1079 - (int)(((pwz /  6.6f) * 0.5f + 0.5f) * 479.0f);
+
+                int radXY = (wz > 1.5f) ? 3 : 2;
+                plot_line_clip(fb, W, H, 0, 0, 1079, 1080, pxy_x, pxy_y, xy_x, xy_y, radXY, cr, cg, cb);
+                plot_line_clip(fb, W, H, 1082, 2, 1918, 598, piso_x, piso_y, iso_x, iso_y, 1, cr, cg, cb);
+                plot_line_clip(fb, W, H, 1082, 602, 1918, 1078, pxz_x, pxz_y, xz_x, xz_y, 2, cr, cg, cb);
             }
         }
-        if (ep_step[ep] == 255u) plot_dot(fb, W, H, px, py, 6, epCol[ep][0], epCol[ep][1], epCol[ep][2]);
-        if (ev >  0.5f)          plot_dot(fb, W, H, px, py, 9, 255, 235, 60);
-        else if (ev < -0.5f)     plot_dot(fb, W, H, px, py, 7, 255, 40, 60);
+
+        if (ev == 16u) {
+            // Золотой 3D-маяк!
+            plot_dot_clip(fb, W, H, 0, 0, 1079, 1080, xy_x, xy_y, 8, 255, 235, 60);
+            plot_dot_clip(fb, W, H, 1082, 2, 1918, 598, iso_x, iso_y, 5, 255, 235, 60);
+            plot_dot_clip(fb, W, H, 1082, 602, 1918, 1078, xz_x, xz_y, 5, 255, 235, 60);
+        } else if (ev == 32u || ev == 48u) {
+            // 32 = статическая стена (красный), 48 = движущийся астероид (ярко-оранжевый!)
+            uint8_t er = 255, eg = (ev == 48u) ? 120 : 35, eb = (ev == 48u) ? 20 : 60;
+            plot_dot_clip(fb, W, H, 0, 0, 1079, 1080, xy_x, xy_y, 6, er, eg, eb);
+            plot_dot_clip(fb, W, H, 1082, 2, 1918, 598, iso_x, iso_y, 4, er, eg, eb);
+            plot_dot_clip(fb, W, H, 1082, 602, 1918, 1078, xz_x, xz_y, 4, er, eg, eb);
+        }
         ep_step[ep]++;
     }
 
     int ok = write_png_rgb24(path, fb, (uint32_t)W, (uint32_t)H);
-    printf("[RENDER ARENA 1080P] %s -> %s (%ux%u, %u traj pts)\n", ok ? "SAVED" : "FAIL", path, (uint32_t)W, (uint32_t)H, count);
+    printf("[RENDER 3D FLIGHT 1080P] %s -> %s (%ux%u, %u pts)\n", ok ? "SAVED" : "FAIL", path, (uint32_t)W, (uint32_t)H, count);
     free(fb);
 }
 
-static uint32_t seed_blind_agent(NeuroMetaCluster *pool, uint32_t seed) {
+// 100% Blind-Seed 3D Drone Brain: 9 inputs (3x3 on X=4) + 6 outputs (3x2 on X=9), 0 relays, 0 axons!
+static uint32_t seed_blind_drone3d(NeuroMetaCluster *pool, uint32_t seed) {
     memset(pool, 0, sizeof(NeuroMetaCluster) * GRID_N);
     for (uint32_t i = 0; i < GRID_N; ++i) {
         pool[i].axon_dst0 = 0xFFFFFFFFu;
@@ -515,7 +638,7 @@ static uint32_t seed_blind_agent(NeuroMetaCluster *pool, uint32_t seed) {
         pool[i].seed_hash = (i + 1u) * 2654435761u ^ (seed * 0x9E3779B9u);
     }
     uint32_t active = 0;
-    for (uint32_t z = 7; z <= 8; ++z) {
+    for (uint32_t z = 6; z <= 8; ++z) {
         for (uint32_t y = 6; y <= 8; ++y) {
             uint32_t id = flat_idx(4, y, z);
             pool[id].flags_role = ROLE_INPUT;
@@ -525,7 +648,7 @@ static uint32_t seed_blind_agent(NeuroMetaCluster *pool, uint32_t seed) {
         }
     }
     for (uint32_t z = 7; z <= 8; ++z) {
-        for (uint32_t y = 7; y <= 8; ++y) {
+        for (uint32_t y = 6; y <= 8; ++y) {
             uint32_t id = flat_idx(9, y, z);
             pool[id].flags_role = ROLE_OUTPUT;
             pool[id].energy = 1.0f;
@@ -538,6 +661,7 @@ static uint32_t seed_blind_agent(NeuroMetaCluster *pool, uint32_t seed) {
             active++;
         }
     }
+    // 15 / 4096 active (99.63% empty Centroid O(0) void!)
     return active;
 }
 
@@ -549,10 +673,13 @@ static void record_env_dispatch(VkCtx *ctx, const EnvPush *epc, const VkMemoryBa
     vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, bar, 0, NULL, 0, NULL);
 }
 
-static ArenaEval eval_frozen_arena(VkCtx *ctx, const char *label, uint32_t eval_seed) {
-    const float starts[4][3] = {
-        {-7.6f, -7.6f,  0.55f}, { 7.6f, -7.6f,  2.45f},
-        { 7.6f,  7.6f, -2.45f}, {-7.6f,  7.6f, -0.55f}
+static ArenaEval3D eval_frozen_arena_3d(VkCtx *ctx, const char *label, uint32_t eval_seed) {
+    // 4 3D старта на разных этажах высоты Z = {-3.2, +3.2, -2.8, +2.8}
+    const float starts[4][5] = {
+        {-7.6f, -7.6f, -3.2f,  0.55f,  0.15f},
+        { 7.6f, -7.6f,  3.2f,  2.45f, -0.15f},
+        { 7.6f,  7.6f, -2.8f, -2.45f,  0.15f},
+        {-7.6f,  7.6f,  2.8f, -0.55f, -0.15f}
     };
     VkCommandBufferBeginInfo binfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
@@ -576,8 +703,9 @@ static ArenaEval eval_frozen_arena(VkCtx *ctx, const char *label, uint32_t eval_
             VK_CHECK(vkBeginCommandBuffer(ctx->cmd, &binfo));
 
             if (chunk == 0u) {
-                EnvPush rset = { .phase = 0u, .phys_step = 0u, .eps_scale = 0.0f, .eval_mode = 1u,
-                                 .start_x = starts[ep][0], .start_y = starts[ep][1], .start_h = starts[ep][2], .ep_id = ep };
+                EnvPush rset = { .phase = 0u, .phys_step = 0u, .eval_mode = 1u, .ep_id = ep, .eps_scale = 0.0f,
+                                 .start_x = starts[ep][0], .start_y = starts[ep][1], .start_z = starts[ep][2],
+                                 .start_yaw = starts[ep][3], .start_pitch = starts[ep][4] };
                 record_env_dispatch(ctx, &rset, &compBar);
             }
 
@@ -592,8 +720,8 @@ static ArenaEval eval_frozen_arena(VkCtx *ctx, const char *label, uint32_t eval_
                     vkCmdDispatch(ctx->cmd, 4, 4, 4);
                     vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
                 }
-                EnvPush actp = { .phase = 1u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 1u, .ep_id = ep };
-                EnvPush cmp  = { .phase = 2u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 1u, .ep_id = ep };
+                EnvPush actp = { .phase = 1u, .phys_step = pstep, .eval_mode = 1u, .ep_id = ep, .eps_scale = 0.0f };
+                EnvPush cmp  = { .phase = 2u, .phys_step = pstep, .eval_mode = 1u, .ep_id = ep, .eps_scale = 0.0f };
                 record_env_dispatch(ctx, &actp, &compBar);
                 record_env_dispatch(ctx, &cmp,  &compBar);
             }
@@ -603,14 +731,15 @@ static ArenaEval eval_frozen_arena(VkCtx *ctx, const char *label, uint32_t eval_
         }
     }
 
-    ArenaEval ev = {
-        .goals      = ctx->ag->goals_hit,
-        .collisions = ctx->ag->collisions,
-        .avg_reward = (double)ctx->ag->reward_accum / 1024.0,
-        .avg_sdf    = (double)ctx->ag->min_sdf_accum / 1024.0
+    ArenaEval3D ev = {
+        .goals          = ctx->ag->goals_hit,
+        .collisions     = ctx->ag->collisions,
+        .dyn_collisions = ctx->ag->dyn_collisions,
+        .avg_reward     = (double)ctx->ag->reward_accum / 1024.0,
+        .avg_sdf        = (double)ctx->ag->min_sdf_accum / 1024.0
     };
-    printf("[%s] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=%u | Collisions=%u | AvgReward=%+.3f | AvgClearance=%.2f\n",
-           label, ev.goals, ev.collisions, ev.avg_reward, ev.avg_sdf);
+    printf("[%s] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=%u | Cols=%u (DynAst=%u) | AvgReward=%+.3f | AvgClr=%.2f\n",
+           label, ev.goals, ev.collisions, ev.dyn_collisions, ev.avg_reward, ev.avg_sdf);
 
     *ctx->ag = saved_ag;
     VK_CHECK(vkResetCommandBuffer(ctx->cmd, 0));
@@ -693,12 +822,14 @@ static uint32_t apply_cortical_lesion(VkCtx *ctx, uint32_t lesion_pct, int focal
     return to_kill;
 }
 
-static double run_embodied_stage(VkCtx *ctx, const char *stage_name, uint32_t start_pstep,
-                                 uint32_t stage_steps, float lr_hi, float eps_hi, int quiet_csv) {
+static double run_drone3d_stage(VkCtx *ctx, const char *stage_name, uint32_t start_pstep,
+                                uint32_t stage_steps, float lr_hi, float eps_hi, int quiet_csv) {
     if (stage_steps == 0u) return 0.0;
-    const float train_starts[4][3] = {
-        {-7.6f, -7.6f,  0.55f}, { 7.6f, -7.6f,  2.45f},
-        { 7.6f,  7.6f, -2.45f}, {-7.6f,  7.6f, -0.55f}
+    const float train_starts[4][5] = {
+        {-7.6f, -7.6f, -3.2f,  0.55f,  0.15f},
+        { 7.6f, -7.6f,  3.2f,  2.45f, -0.15f},
+        { 7.6f,  7.6f, -2.8f, -2.45f,  0.15f},
+        {-7.6f,  7.6f,  2.8f, -0.55f, -0.15f}
     };
     const uint32_t BATCH = 64;
     VkCommandBufferBeginInfo binfo = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -724,8 +855,9 @@ static double run_embodied_stage(VkCtx *ctx, const char *stage_name, uint32_t st
             uint32_t pstep = start_pstep + lstep;
             if ((lstep & 255u) == 0u) {
                 uint32_t ep = (pstep >> 8u) & 3u;
-                EnvPush rset = { .phase = 0u, .phys_step = pstep, .eps_scale = 0.0f, .eval_mode = 0u,
-                                 .start_x = train_starts[ep][0], .start_y = train_starts[ep][1], .start_h = train_starts[ep][2], .ep_id = ep };
+                EnvPush rset = { .phase = 0u, .phys_step = pstep, .eval_mode = 0u, .ep_id = ep, .eps_scale = 0.0f,
+                                 .start_x = train_starts[ep][0], .start_y = train_starts[ep][1], .start_z = train_starts[ep][2],
+                                 .start_yaw = train_starts[ep][3], .start_pitch = train_starts[ep][4] };
                 record_env_dispatch(ctx, &rset, &compBar);
             }
 
@@ -735,7 +867,7 @@ static double run_embodied_stage(VkCtx *ctx, const char *stage_name, uint32_t st
                                          : (lr_mid - (lr_mid - 0.06f) * ((prog - 0.65f) / 0.35f));
             float g_thr = (prog < 0.65f) ? 0.48f : 1.50f;
             float p_thr = (prog < 0.65f) ? 0.12f : (0.12f + 0.06f * ((prog - 0.65f) / 0.35f));
-            float eps_s = eps_hi * (1.0f - 0.65f * prog);
+            float eps_s = eps_hi * (1.0f - 0.62f * prog);
 
             if (k == run - 1u) {
                 vkCmdFillBuffer(ctx->cmd, ctx->bufStats, 24, 8, 0);
@@ -752,7 +884,7 @@ static double run_embodied_stage(VkCtx *ctx, const char *stage_name, uint32_t st
                 vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
             }
 
-            EnvPush actp = { .phase = 1u, .phys_step = pstep, .eps_scale = eps_s, .eval_mode = 0u };
+            EnvPush actp = { .phase = 1u, .phys_step = pstep, .eval_mode = 0u, .eps_scale = eps_s };
             record_env_dispatch(ctx, &actp, &compBar);
 
             NeuroPush fbpc = { .lr = lr, .growth_thresh = g_thr, .prune_thresh = p_thr,
@@ -769,7 +901,7 @@ static double run_embodied_stage(VkCtx *ctx, const char *stage_name, uint32_t st
             vkCmdDispatch(ctx->cmd, 4, 4, 4);
             vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compBar, 0, NULL, 0, NULL);
 
-            EnvPush cmp = { .phase = 2u, .phys_step = pstep, .eps_scale = eps_s, .eval_mode = 0u };
+            EnvPush cmp = { .phase = 2u, .phys_step = pstep, .eval_mode = 0u, .eps_scale = eps_s };
             record_env_dispatch(ctx, &cmp, &compBar);
         }
 
@@ -845,11 +977,11 @@ static uint32_t audit_topology(VkCtx *ctx, const char *tag, const uint8_t *lesio
 }
 
 int main(int argc, char **argv) {
-    uint32_t phys_steps   = 8192;
-    uint32_t rec_steps    = 4096;
-    uint32_t max_clusters = 300;
+    uint32_t phys_steps   = 10240;
+    uint32_t rec_steps    = 0;     // Укажи --lesion-pct 35 --rec-steps 6144 для 3D Mid-Flight Surgery!
+    uint32_t max_clusters = 320;
     uint32_t seed         = 202;
-    uint32_t lesion_pct   = 35;
+    uint32_t lesion_pct   = 0;
     int      lesion_focal = 1;
     int      verify       = 0;
     int      quiet_csv    = 0;
@@ -867,7 +999,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--quiet-csv")) quiet_csv = 1;
     }
 
-    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "prism-neuro-vox-v23", .apiVersion = VK_API_VERSION_1_2 };
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "prism-neuro-vox-v30", .apiVersion = VK_API_VERSION_1_2 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     VkInstance inst; VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
 
@@ -882,9 +1014,9 @@ int main(int argc, char **argv) {
         if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = devs[i]; break; }
     }
     vkGetPhysicalDeviceProperties(pd, &props);
-    printf("[PRISM-NEURO-VOX v2.3 EMBODIED SURGERY] GPU: %s (type=%d, tsPeriod=%.2f ns) | seed=%u | steps=%u+%u | lesion=%u%%(%s)\n",
+    printf("[PRISM-NEURO-VOX v3.0 3D DYNAMIC FLIGHT] GPU: %s (type=%d, tsPeriod=%.2f ns) | seed=%u | steps=%u+%u | max=%u\n",
            props.deviceName, props.deviceType, props.limits.timestampPeriod,
-           seed, phys_steps, rec_steps, lesion_pct, lesion_focal ? "focal" : "diffuse");
+           seed, phys_steps, rec_steps, max_clusters);
 
     uint32_t qfCnt = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, NULL);
     VkQueueFamilyProperties qfp[16]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, qfp);
@@ -923,7 +1055,7 @@ int main(int argc, char **argv) {
     VK_CHECK(vkMapMemory(dev, memAgent, 0, sizeof(AgentState), 0, &pAgent));
     VK_CHECK(vkMapMemory(dev, memTraj,  0, trajSz, 0, &pTraj));
 
-    uint32_t initActive = seed_blind_agent((NeuroMetaCluster *)pStage, seed);
+    uint32_t initActive = seed_blind_drone3d((NeuroMetaCluster *)pStage, seed);
     NeuroStats *st = (NeuroStats *)pStats;
     AgentState *ag = (AgentState *)pAgent;
     memset(st, 0, sizeof(NeuroStats));
@@ -1035,62 +1167,69 @@ int main(int argc, char **argv) {
 
     char path[512];
 
-    // === 0. BASELINE UNTRAINED (10 clusters, 0 relays) ===
-    ArenaEval ev_base = eval_frozen_arena(&ctx, "BASELINE_UNTRAINED", seed + 999u);
-    analyze_trajectories("BASELINE", ctx.traj, TRAJ_MAX);
+    // === 0. HONEST UNTRAINED 3D BASELINE (15 clusters, 0 relays, 0 axons) ===
+    ArenaEval3D ev_base = eval_frozen_arena_3d(&ctx, "BASELINE_3D", seed + 999u);
+    analyze_trajectories_3d("BEFORE", ctx.traj, TRAJ_MAX);
+    if (rctx.ready) {
+        snprintf(path, sizeof(path), "%s_0_before_flight3d.png", render_prefix);
+        render_arena_3d_png(path, ctx.traj, TRAJ_MAX);
+    }
 
     if (!quiet_csv) {
         printf("stage,phys_step,active,o0_saved_pct,born,pruned,synapses,goals,collisions,avg_reward,wave64_skips,gpu_ms_pstep,nans\n");
     }
 
-    // === 1. STAGE 1: BLIND-SEED EMBODIED DEVELOPMENT ===
-    double ms_s1 = run_embodied_stage(&ctx, "1_TRAIN", 0u, phys_steps, 0.42f, 0.45f, quiet_csv);
-    ArenaEval ev_s1 = eval_frozen_arena(&ctx, "STAGE1_HEALTHY", seed + 999u);
-    analyze_trajectories("HEALTHY", ctx.traj, TRAJ_MAX);
+    // === 1. STAGE 1: BLIND-SEED 6-DoF 3D FLIGHT DEVELOPMENT ===
+    double ms_s1 = run_drone3d_stage(&ctx, "1_FLIGHT3D", 0u, phys_steps, 0.42f, 0.45f, quiet_csv);
+    ArenaEval3D ev_s1 = eval_frozen_arena_3d(&ctx, "TRAINED_3D", seed + 999u);
+    analyze_trajectories_3d("AFTER", ctx.traj, TRAJ_MAX);
     if (verify) audit_topology(&ctx, "STAGE1", NULL, 0u);
     if (rctx.ready) {
-        snprintf(path, sizeof(path), "%s_1_healthy_brain.png", render_prefix);
+        snprintf(path, sizeof(path), "%s_1_trained_brain.png", render_prefix);
         render_brain_frame(&rctx, &ctx, path, -26.0f, 22.0f, 18.5f);
-        snprintf(path, sizeof(path), "%s_1_healthy_arena.png", render_prefix);
-        render_arena_map_png(path, ctx.traj, TRAJ_MAX);
+        snprintf(path, sizeof(path), "%s_1_trained_flight3d.png", render_prefix);
+        render_arena_3d_png(path, ctx.traj, TRAJ_MAX);
     }
 
-    // === 2. MID-FLIGHT 35% CORTICAL STROKE & LIVE REGENERATION ===
+    // === 2. OPTIONAL 3D MID-FLIGHT SURGERY (--lesion-pct 35 --rec-steps 6144) ===
     uint8_t lesion_mask[GRID_N];
     uint32_t killed = 0u, refilled = 0u;
-    ArenaEval ev_stroke = ev_s1, ev_healed = ev_s1;
+    ArenaEval3D ev_stroke = ev_s1, ev_healed = ev_s1;
     double ms_s2 = 0.0;
 
     if (lesion_pct > 0u && rec_steps > 0u) {
         killed = apply_cortical_lesion(&ctx, lesion_pct, lesion_focal, seed, lesion_mask);
-        ev_stroke = eval_frozen_arena(&ctx, "POST_STROKE", seed + 999u);
-        analyze_trajectories("POST_STROKE", ctx.traj, TRAJ_MAX);
+        ev_stroke = eval_frozen_arena_3d(&ctx, "POST_STROKE_3D", seed + 999u);
+        analyze_trajectories_3d("POST_STROKE", ctx.traj, TRAJ_MAX);
         if (rctx.ready) {
             snprintf(path, sizeof(path), "%s_2_crater_brain.png", render_prefix);
             render_brain_frame(&rctx, &ctx, path, -26.0f, 22.0f, 18.5f);
-            snprintf(path, sizeof(path), "%s_2_crater_arena.png", render_prefix);
-            render_arena_map_png(path, ctx.traj, TRAJ_MAX);
+            snprintf(path, sizeof(path), "%s_2_crater_flight3d.png", render_prefix);
+            render_arena_3d_png(path, ctx.traj, TRAJ_MAX);
         }
 
-        ms_s2 = run_embodied_stage(&ctx, "2_RECOVER", phys_steps, rec_steps, 0.40f, 0.40f, quiet_csv);
-        ev_healed = eval_frozen_arena(&ctx, "STAGE2_HEALED", seed + 999u);
-        analyze_trajectories("HEALED", ctx.traj, TRAJ_MAX);
+        ms_s2 = run_drone3d_stage(&ctx, "2_RECOVER3D", phys_steps, rec_steps, 0.40f, 0.40f, quiet_csv);
+        ev_healed = eval_frozen_arena_3d(&ctx, "HEALED_3D", seed + 999u);
+        analyze_trajectories_3d("HEALED", ctx.traj, TRAJ_MAX);
         if (verify) refilled = audit_topology(&ctx, "STAGE2", lesion_mask, killed);
         if (rctx.ready) {
             snprintf(path, sizeof(path), "%s_3_healed_brain.png", render_prefix);
             render_brain_frame(&rctx, &ctx, path, -26.0f, 22.0f, 18.5f);
-            snprintf(path, sizeof(path), "%s_3_healed_arena.png", render_prefix);
-            render_arena_map_png(path, ctx.traj, TRAJ_MAX);
+            snprintf(path, sizeof(path), "%s_3_healed_flight3d.png", render_prefix);
+            render_arena_3d_png(path, ctx.traj, TRAJ_MAX);
         }
     }
 
-    printf("[V23 SUMMARY] seed=%u | Base(G=%u,C=%u) -> Healthy(G=%u,C=%u,R=%+.3f,Clr=%.2f) -> Stroke-%u(G=%u,C=%u,R=%+.3f) -> Healed(G=%u,C=%u,R=%+.3f,Clr=%.2f,Refill=%u/%u) | GPU=%.1f+%.1f ms\n",
-           seed,
-           ev_base.goals, ev_base.collisions,
-           ev_s1.goals, ev_s1.collisions, ev_s1.avg_reward, ev_s1.avg_sdf,
-           killed, ev_stroke.goals, ev_stroke.collisions, ev_stroke.avg_reward,
-           ev_healed.goals, ev_healed.collisions, ev_healed.avg_reward, ev_healed.avg_sdf,
-           refilled, killed, ms_s1, ms_s2);
+    printf("[V30 SUMMARY] seed=%u | Base(G=%u,C=%u,Dyn=%u) -> Trained3D(G=%u,C=%u,Dyn=%u,R=%+.3f,Clr=%.2f) | Active=%u | GPU=%.1f ms (%.3f ms/pstep)",
+           seed, ev_base.goals, ev_base.collisions, ev_base.dyn_collisions,
+           ev_s1.goals, ev_s1.collisions, ev_s1.dyn_collisions, ev_s1.avg_reward, ev_s1.avg_sdf,
+           ctx.st->active_count, ms_s1, ms_s1 / (double)phys_steps);
+    if (killed > 0u) {
+        printf(" | Stroke-%u(G=%u,C=%u) -> Healed(G=%u,C=%u,Refill=%u/%u)",
+               killed, ev_stroke.goals, ev_stroke.collisions,
+               ev_healed.goals, ev_healed.collisions, refilled, killed);
+    }
+    printf("\n");
 
     render_ctx_destroy(&rctx, dev);
     vkDestroyQueryPool(dev, qpool, NULL);

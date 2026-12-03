@@ -119,6 +119,39 @@ vec2 pickGoal(vec2 p, inout uint rng) {
     return GOAL_SPOTS[start];
 }
 
+// Чистая скалярная физическая награда R(s, a) — общая для реального мира и мозжечковой пробы
+float evalStepReward(vec2 p, float h, vec2 g,
+                     float prevDist, float prevSdf, float prevCos, float prevLC,
+                     float steer, float thr) {
+    float nh = h + 0.24 * steer;
+    float nv = 0.24 + 0.14 * thr; // [0.10 .. 0.38]
+    vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
+    float nsdf = arenaSdf(np);
+    float crashed = (nsdf < 0.48) ? 1.0 : 0.0;
+
+    float ndist = length(g - np);
+    vec2  toG   = g - np;
+    float ncos  = cos(atan(toG.y, toG.x) - nh);
+    float newLC = castLidar(np, nh);
+    float hitGoal = (ndist < 1.35) ? 1.0 : 0.0;
+
+    // Нелинейное переключение: когда столб близко — приоритет оптического потока лидара, когда чисто — курс на маяк!
+    float loomUrg = smoothstep(0.25, -0.55, prevLC);
+    float sdfUrg  = smoothstep(1.65,  0.55, prevSdf);
+    float painUrg = max(loomUrg, sdfUrg);
+
+    float progress   = clamp((prevDist - ndist) / 0.38, -1.0, 1.0);
+    float alignDelta = clamp((ncos - prevCos) * 4.0, -1.0, 1.0);
+    float clearDelta = clamp((nsdf - prevSdf) * 3.0, -1.0, 1.0);
+    float loomRelief = clamp((newLC - prevLC) * 2.5, -1.0, 1.0);
+
+    return (1.0 - 0.72 * painUrg) * (1.80 * progress + 1.65 * alignDelta)
+         + (0.15 + 0.85 * painUrg) * (1.65 * clearDelta + 1.90 * loomRelief)
+         + 5.00 * hitGoal
+         - 2.60 * crashed
+         - 0.12 * steer * steer;
+}
+
 void main() {
     uint rng = ag.rng_state;
 
@@ -149,47 +182,54 @@ void main() {
         return;
     }
 
-    // --- PHASE 1: ФИЗИКА + ANTI-SPIN LOOMING DOPAMINE ---
+    // --- PHASE 1: ФИЗИКА + CEREBELLAR CAUSAL ADVANTAGE (ZERO STATE CONFOUNDING!) ---
     if (pc.phase == 1u) {
+        vec2  p = vec2(ag.px, ag.py);
+        vec2  g = vec2(ag.goal_x, ag.goal_y);
+        float h = ag.heading;
+        float prevLC = ag.cur_sens[1];
+
         float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
         float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
 
-        float uS = (pc.eval_mode == 0u) ? randSym(rng) : 0.0;
-        float uT = (pc.eval_mode == 0u) ? randSym(rng) : 0.0;
+        // Отражаем пробу внутрь [-1, 1], чтобы моторная кора не залипала в насыщении
+        float dS = 0.0, dT = 0.0;
+        if (pc.eval_mode == 0u) {
+            float uS = randSym(rng);
+            float uT = randSym(rng);
+            // Минимальная амплитуда зонда 0.35 * eps_scale -> чистый сигнал без деления на 0
+            dS = ((uS >= 0.0) ? (0.35 + 0.65 * uS) : (-0.35 + 0.65 * uS)) * pc.eps_scale;
+            dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * pc.eps_scale;
+            if (steerRaw + dS >  1.0 || steerRaw + dS < -1.0) dS = -dS;
+            if (thrRaw   + dT >  1.0 || thrRaw   + dT < -1.0) dT = -dT;
+        }
 
-        float steer = clamp(steerRaw + uS * pc.eps_scale, -1.0, 1.0);
-        float thr   = clamp(thrRaw   + uT * pc.eps_scale, -1.0, 1.0);
-        // Точная фактическая дельта после clamp -> 0 смещения в насыщении!
+        float steer = clamp(steerRaw + dS, -1.0, 1.0);
+        float thr   = clamp(thrRaw   + dT, -1.0, 1.0);
         float actual_dS = steer - steerRaw;
         float actual_dT = thr   - thrRaw;
 
-        // Чуть более плавный радиус разворота + крейсерская тяга (убивает волчок на месте!)
-        float nh = ag.heading + 0.22 * steer;
-        float nv = 0.24 + 0.12 * thr; // [0.12 .. 0.36]
-        vec2  np = vec2(ag.px, ag.py) + vec2(cos(nh), sin(nh)) * nv;
+        // 1. Реальный шаг в SDF-мире
+        float nh = h + 0.24 * steer;
+        float nv = 0.24 + 0.14 * thr;
+        vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
         float nsdf = arenaSdf(np);
 
-        float crashed = 0.0;
+        float r_real = evalStepReward(p, h, g, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer, thr);
+
         float eventCode = 0.0;
-        if (nsdf < 0.45) {
-            crashed = 1.0;
+        if (nsdf < 0.48) {
             eventCode = -1.0;
             ag.collisions++;
             vec2 grad = sdfGrad(np);
-            np += grad * (0.65 - nsdf);
+            np += grad * (0.68 - nsdf);
             np = clamp(np, vec2(-9.3), vec2(9.3));
             nh += ((randSym(rng) >= 0.0) ? 0.55 : -0.55);
             nsdf = arenaSdf(np);
         }
 
-        vec2 g = vec2(ag.goal_x, ag.goal_y);
         float ndist = length(g - np);
-        vec2 toG = g - np;
-        float ncos = cos(atan(toG.y, toG.x) - nh);
-
-        float hitGoal = 0.0;
         if (ndist < 1.35) {
-            hitGoal = 1.0;
             eventCode = 1.0;
             ag.goals_hit++;
             g = pickGoal(np, rng);
@@ -197,47 +237,30 @@ void main() {
             ag.goal_y = g.y;
         }
 
-        // Считаем новые сенсоры сразу -> получаем физическую разгрузку переднего луча (Looming Reflex!)
-        float ns[6];
-        computeSensors(np, nh, g, ns);
-        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
-
-        float prevLC  = ag.cur_sens[1];
-        float newLC   = ns[1];
-        float loomUrg = smoothstep(0.35, -0.55, prevLC);
-        float painUrg = max(smoothstep(1.90, 0.55, ag.prev_min_sdf), loomUrg);
-
-        float progress   = clamp((ag.prev_dist - ndist) / 0.36, -1.0, 1.0);
-        float alignDelta = clamp((ncos - ag.prev_cos_goal) * 3.8, -1.0, 1.0);
-        float clearDelta = clamp((nsdf - ag.prev_min_sdf) * 3.0, -1.0, 1.0);
-        float loomRelief = clamp((newLC - prevLC) * 2.2, -1.0, 1.0);
-
-        // Анти-спин: кружение на месте даёт -0.34, движение к маяку -> +1.53, уход от столба -> мгновенный дофамин!
-        float spinPenalty = 0.20 * steer * steer;
-        float livingCost  = 0.18;
-
-        float r = (1.0 - 0.55 * painUrg) * (1.65 * progress + 1.25 * alignDelta + 0.35 * ncos)
-                + painUrg * (1.60 * clearDelta + 1.35 * loomRelief - 0.45)
-                + 4.50 * hitGoal
-                - 1.65 * crashed
-                - spinPenalty
-                - livingCost;
-
-        float td = clamp(r - ag.baseline_r, -1.8, 1.8);
+        // 2. Мозжечковый причинный Advantage (развязка руля и тяги, 0% фонового шума!)
+        float errS = 0.0, errT = 0.0;
         if (pc.eval_mode == 0u) {
-            ag.baseline_r = 0.90 * ag.baseline_r + 0.10 * clamp(r, -1.5, 2.0);
+            float r_base = evalStepReward(p, h, vec2(ag.goal_x, ag.goal_y),
+                                          ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thrRaw);
+            // Для честного сравнения при сборе маяка используем исходную точку маяка g_orig
+            vec2 g_orig = (eventCode > 0.5) ? (np) : vec2(ag.goal_x, ag.goal_y);
+            if (eventCode <= 0.5) {
+                float r_s = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer,    thrRaw);
+                float r_t = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thr);
+                float gS = (abs(actual_dS) > 0.03) ? ((r_s - r_base) / actual_dS) : 0.0;
+                float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
+                errS = clamp(gS * 0.85, -1.8, 1.8);
+                errT = clamp(gT * 1.25, -1.8, 1.8);
+            }
         }
 
-        // Постоянная дисперсия градиента на любом eps_scale (0 взрывов 1/eps^2!)
-        float normEps = max(pc.eps_scale, 0.14);
-        ag.err_steer = (pc.eval_mode == 0u) ? clamp(td * (actual_dS / normEps) * 1.15, -1.8, 1.8) : 0.0;
-        ag.err_thr   = (pc.eval_mode == 0u) ? clamp(td * (actual_dT / normEps) * 0.85, -1.8, 1.8) : 0.0;
-
+        ag.err_steer = errS;
+        ag.err_thr   = errT;
         ag.eps_steer = actual_dS;
         ag.eps_thr   = actual_dT;
-        ag.last_r    = r;
-        ag.last_td   = td;
-        ag.reward_accum  += r;
+        ag.last_r    = r_real;
+        ag.last_td   = clamp(0.5 * (abs(errS) + abs(errT)), 0.0, 2.0);
+        ag.reward_accum  += r_real;
         ag.dist_accum    += ndist;
         ag.min_sdf_accum += nsdf;
 
@@ -245,6 +268,10 @@ void main() {
         ag.next_py = np.y;
         ag.next_heading = nh;
         ag.next_speed = nv;
+
+        float ns[6];
+        computeSensors(np, nh, g, ns);
+        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
 
         if (pc.eval_mode != 0u && ag.traj_count < 1024u) {
             Traj[ag.traj_count] = vec4(np.x, np.y, float(pc.ep_id), eventCode);

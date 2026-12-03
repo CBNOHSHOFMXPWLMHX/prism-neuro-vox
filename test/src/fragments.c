@@ -68,6 +68,9 @@
 
 
 
+src/main_deploy.c
+В main(): меняем дефолт float cam_dist = 18.5f; (вместо 14.2f).
+Bullet В блоке if (pr.correct == 8): ставим сразу жёсткий миелиновый замок consolidated = 2
 
 
 

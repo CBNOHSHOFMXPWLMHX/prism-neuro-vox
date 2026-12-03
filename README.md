@@ -1,4 +1,6 @@
 # 🧠 PRISM-NEURO-VOX
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24798838.svg)](https://doi.org/10.5281/zenodo.24798838)
+
 
 **Zero-Multiply, Self-Growing 3D Ternary Neural Tissue on Bare-Metal Vulkan Compute**  
 *No Backpropagation · No Supervised Labels (v2+) · No PyTorch/CUDA · Pure C11 + 4 GLSL Compute Shaders*

@@ -94,7 +94,6 @@ void main() {
     }
 
     if (role == 2u) {
-        // y=6: in0, y=7: in1, y=8: +1.0 tonic bias, y=9: -1.0 tonic bias (breaks odd symmetry!)
         float stim = 0.0;
         if      (gp.y == 6) stim = pc.in0;
         else if (gp.y == 7) stim = pc.in1;
@@ -128,8 +127,7 @@ void main() {
     sum += ternaryAdd(c.w_local_packed, 6, ax0);
     sum += ternaryAdd(c.w_local_packed, 7, ax1);
 
-    // Gain 0.90 + легкий leak (0.15) сохраняет волну на 6+ хопах без затухания
-    float new_act = 0.15 * c.act + 0.85 * tanh(sum * 0.90);
+    float new_act = 0.20 * c.act + 0.80 * tanh(sum * 0.85);
     if (isnan(new_act) || isinf(new_act)) {
         new_act = 0.0;
         atomicAdd(stats.nan_count, 1u);
@@ -145,19 +143,18 @@ void main() {
     float new_err;
     if (role == 3u) {
         new_err = pc.target_out - new_act;
-        // Замеряем ошибку только на устаканившихся тиках 8..15 каждого 16-тикового паттерна
-        if ((pc.step_idx & 15u) >= 8u) {
+        if ((pc.step_idx & 15u) >= 12u) {
             atomicAdd(stats.err_accum_q16, uint(clamp(abs(new_err), 0.0, 4.0) * 65536.0));
             atomicAdd(stats.err_samples, 1u);
         }
     } else {
-        // Гибрид Local Predictive Error + Direct Feedback Alignment (DFA) от выходных узлов
-        float outErr = 0.5 * (PoolIn[flatIdx(ivec3(11, 7, 8))].pred_err +
-                              PoolIn[flatIdx(ivec3(11, 8, 8))].pred_err);
+        // DFA от выходной грани X=9 + локальный Predictive Error
+        float outErr = 0.5 * (PoolIn[flatIdx(ivec3(9, 7, 8))].pred_err +
+                              PoolIn[flatIdx(ivec3(9, 8, 8))].pred_err);
         float fbSign = ((c.seed_hash & 1u) != 0u) ? 1.0 : -1.0;
-        float back_err = e1 * 0.72 + (e0 + e2 + e3 + e4 + e5) * 0.08;
-        float combined = 0.50 * back_err + 0.50 * (fbSign * outErr);
-        float deriv = max(1.0 - new_act * new_act, 0.12);
+        float back_err = e1 * 0.70 + (e0 + e2 + e3 + e4 + e5) * 0.08;
+        float combined = 0.40 * back_err + 0.60 * (fbSign * outErr);
+        float deriv = max(1.0 - new_act * new_act, 0.15);
         new_err = clamp(combined * deriv, -2.0, 2.0);
     }
 
@@ -166,7 +163,7 @@ void main() {
     c.morph_z = abs(e5) - abs(e4);
     c.act = new_act;
     c.pred_err = new_err;
-    c.trace = 0.80 * c.trace + 0.20 * abs(new_act);
+    c.trace = 0.85 * c.trace + 0.15 * abs(new_act);
 
     PoolOut[idx] = c;
 }

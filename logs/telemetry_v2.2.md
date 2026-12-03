@@ -152,3 +152,34 @@ phys_step,active,o0_saved_pct,born,pruned,synapses,goals,collisions,avg_reward,w
 - `logs/pictures/v22_embodied_s101_brain_1080p.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
 - `logs/pictures/v22_embodied_s101_arena_before_1080p.png`: `1080 x 1080`, 8-bit/color RGB, `3,4M`
 - `logs/pictures/v22_embodied_s101_arena_after_1080p.png`: `1080 x 1080`, 8-bit/color RGB, `3,4M`
+
+## 6. Seed `202` Render Run (`logs/run_v22_embodied_s202.txt`, `2026-12-03 15:53 +03:00`)
+- **Command (`test/commands.md`):**
+  `RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 ./build/prism-neuro-vox --steps 8192 --max 300 --seed 202 --quiet-csv --verify --render-prefix logs/pictures/v22_embodied_s202`
+- **Thermal & Memory (`seed=202`):**
+  - Pre-Run: RAM `total=3338`, `used=1797`, `free=552`, `available=1540` MB; dGPU `43.0°C` (`43000` m°C)
+  - Post-Run: RAM `total=3338`, `used=1839`, `free=498`, `available=1498` MB; dGPU `amdgpu-pci-0100` `+46.0°C` (`sclk: 835 MHz`, `mclk: 300 MHz`, `vddgfx: 1.17 V`); iGPU `amdgpu-pci-0008` `+48.0°C`; CPU `k10temp-pci-00c3` `+44.5°C`; `fam15h_power-pci-00c4` `22.01 W`
+```text
+[PRISM-NEURO-VOX v2.2 EMBODIED SDF] GPU: AMD Radeon R7 M360 (RADV ICELAND) (type=2, tsPeriod=37.04 ns) | seed=202 | steps=8192 | max=300
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=2 | Collisions=132 | AvgReward=-0.739 | AvgClearance=1.30
+[BEFORE TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=28 | Path= 59.8 | BoxArea=322.5 | Turn=69.3 rad | CenterSlalom=12 | -> WALL_GRINDER
+  ep1: Goals= 2 | Cols=35 | Path= 59.5 | BoxArea=361.3 | Turn=74.0 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep2: Goals= 0 | Cols=45 | Path= 57.3 | BoxArea=222.1 | Turn=99.6 rad | CenterSlalom=16 | -> WALL_GRINDER
+  ep3: Goals= 0 | Cols=24 | Path= 59.8 | BoxArea=360.7 | Turn=69.2 rad | CenterSlalom= 0 | -> WALL_GRINDER
+[RENDER ARENA 1080P] SAVED -> logs/pictures/v22_embodied_s202_arena_before_1080p.png (1080x1080, 1024 traj pts)
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=16 | Collisions=143 | AvgReward=+0.134 | AvgClearance=1.38
+[AFTER TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 3 | Cols=44 | Path= 90.8 | BoxArea=317.8 | Turn=61.4 rad | CenterSlalom=34 | -> WALL_GRINDER
+  ep1: Goals= 5 | Cols=24 | Path= 94.2 | BoxArea=316.8 | Turn=45.8 rad | CenterSlalom=38 | -> WALL_GRINDER
+  ep2: Goals= 4 | Cols=55 | Path= 87.4 | BoxArea=321.6 | Turn=100.6 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep3: Goals= 4 | Cols=20 | Path= 93.1 | BoxArea=309.2 | Turn=37.0 rad | CenterSlalom=29 | -> WALL_GRINDER
+[TOPOLOGY] Layers X4..X9: [6 | 42, 61, 74, 70 | 4] | Axons(to_in=164, internal=280) | RelayBias(0:71, +:16, mid:52, deep:108)
+[VERIFY] Active=257 (stats=257) | LongAxons=444 | NaN/Inf=0 | 100% PASS
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v22_embodied_s202_brain_1080p.png | GPU=10.15 ms | Active=257
+[RENDER ARENA 1080P] SAVED -> logs/pictures/v22_embodied_s202_arena_after_1080p.png (1080x1080, 1024 traj pts)
+[V20 SUMMARY] seed=202 | Base(G=2,C=132,R=-0.739) -> Trained(G=16,C=143,R=+0.134,Clr=1.38) | Active=257 | GPU=3728.5 ms (0.455 ms/pstep)
+```
+- `logs/pictures/v22_embodied_s202_brain_1080p.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v22_embodied_s202_arena_before_1080p.png`: `1080 x 1080`, 8-bit/color RGB, `3,4M`
+- `logs/pictures/v22_embodied_s202_arena_after_1080p.png`: `1080 x 1080`, 8-bit/color RGB, `3,4M`

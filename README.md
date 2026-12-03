@@ -222,3 +222,8 @@ RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
 - **Why `RADV_PERFTEST=aco`?** Mesa's ACO compiler produces tightly scheduled Wave64 GCN 1.2 code for the 8 KB LDS raytracer and `subgroupBallot` paths without spilling registers.
 - **Stochasticity across runs:** Because neurogenesis and blind chemotaxis depend on atomic race order across 64 concurrent Wave64 workgroups, exact cluster counts vary slightly between runs of the same seed while macro-behavior (collision suppression, 3D altitude mastery, post-stroke regeneration) stays consistent across blind seeds.
 - **Zero cherry-picked physics:** Every reported metric (`Goals`, `Cols`, `DynAst`, `AvgReward`) is measured under strict **Frozen Eval** (`lr = 0`, `eps = 0`, `PoolA` backed up and restored) across 4 corner starts at opposite altitudes (`Z = ±2.8..±3.2`).
+
+
+## 📜 License
+
+**PRISM-NEURO-VOX** is dual-licensed under **GNU AGPLv3** ([`LICENSE`](LICENSE)) for open-source and academic research, and a separate **Commercial License** ([`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md)) for proprietary, closed-source, or commercial deployments. See [`NOTICE`](NOTICE) for attribution requirements.

@@ -1,0 +1,164 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// 4x4x4 = 64 threads = ровно 1 Wave64 на Topaz XT GCN 1.2
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+layout(std430, binding = 0) readonly  buffer BufIn    { NeuroMetaCluster PoolIn[]; };
+layout(std430, binding = 1) writeonly buffer BufOut   { NeuroMetaCluster PoolOut[]; };
+layout(std430, binding = 2) coherent  buffer BufStats {
+    uint active_count, total_born, total_pruned, nan_count;
+    uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
+} stats;
+
+layout(push_constant) uniform Push {
+    float in0, in1, target_out, lr;
+    float growth_thresh, prune_thresh;
+    uint  step_idx, max_clusters;
+} pc;
+
+// 768 bytes LDS per Wave64 -> максимальный occupancy на 64 КБ LDS Topaz XT
+shared float s_act[64];
+shared float s_err[64];
+shared uint  s_anyActive;
+
+uint flatIdx(ivec3 p) {
+    return uint(p.x) + (uint(p.y) << 4u) + (uint(p.z) << 8u);
+}
+
+// Zero-Multiply BitNet decode: 01 -> +val, 10 -> -val, 00 -> 0 (0 FP mul!)
+float ternaryAdd(uint packed, int slot, float val) {
+    uint code = bitfieldExtract(packed, slot * 2, 2);
+    if (code == 1u) return  val;
+    if (code == 2u) return -val;
+    return 0.0;
+}
+
+float readNbrAct(ivec3 gp, ivec3 lp, ivec3 d) {
+    ivec3 np = gp + d;
+    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(16)))) return 0.0;
+    ivec3 nl = lp + d;
+    if (all(greaterThanEqual(nl, ivec3(0))) && all(lessThan(nl, ivec3(4)))) {
+        return s_act[uint(nl.x) + (uint(nl.y) << 2u) + (uint(nl.z) << 4u)];
+    }
+    return PoolIn[flatIdx(np)].act;
+}
+
+float readNbrErr(ivec3 gp, ivec3 lp, ivec3 d) {
+    ivec3 np = gp + d;
+    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(16)))) return 0.0;
+    ivec3 nl = lp + d;
+    if (all(greaterThanEqual(nl, ivec3(0))) && all(lessThan(nl, ivec3(4)))) {
+        return s_err[uint(nl.x) + (uint(nl.y) << 2u) + (uint(nl.z) << 4u)];
+    }
+    return PoolIn[flatIdx(np)].pred_err;
+}
+
+void main() {
+    ivec3 gp = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 lp = ivec3(gl_LocalInvocationID.xyz);
+    uint idx = flatIdx(gp);
+    uint lid = uint(lp.x) + (uint(lp.y) << 2u) + (uint(lp.z) << 4u);
+
+    NeuroMetaCluster c = PoolIn[idx];
+    uint role = c.flags_role & 3u;
+
+    s_act[lid] = c.act;
+    s_err[lid] = c.pred_err;
+    if (lid == 0u) s_anyActive = 0u;
+    barrier();
+
+    // Hardware v_ballot_b64 Centroid O(0) Wave64 Skip
+    uvec4 wb = subgroupBallot(role != 0u);
+    if (subgroupElect() && ((wb.x | wb.y | wb.z | wb.w) != 0u)) {
+        atomicOr(s_anyActive, 1u);
+    }
+    barrier();
+
+    if (s_anyActive == 0u) {
+        if (lid == 0u) atomicAdd(stats.ballot_skipped, 1u);
+        PoolOut[idx].flags_role = 0u;
+        PoolOut[idx].act = 0.0;
+        PoolOut[idx].pred_err = 0.0;
+        PoolOut[idx].energy = 0.0;
+        return;
+    }
+
+    if (role == 0u) {
+        PoolOut[idx] = c;
+        return;
+    }
+
+    if (role == 2u) {
+        // Input face at X=4: четные Y -> in0, нечетные Y -> in1
+        float stim = ((gp.y & 1) == 0) ? pc.in0 : pc.in1;
+        c.act = stim;
+        c.trace = 0.8 * c.trace + 0.2 * abs(stim);
+        c.pred_err = 0.0;
+        c.energy = 1.0;
+        PoolOut[idx] = c;
+        return;
+    }
+
+    // 6-neighbor activations из LDS / halo + 2 long-range axons
+    float a0 = readNbrAct(gp, lp, ivec3(-1, 0, 0));
+    float a1 = readNbrAct(gp, lp, ivec3( 1, 0, 0));
+    float a2 = readNbrAct(gp, lp, ivec3( 0,-1, 0));
+    float a3 = readNbrAct(gp, lp, ivec3( 0, 1, 0));
+    float a4 = readNbrAct(gp, lp, ivec3( 0, 0,-1));
+    float a5 = readNbrAct(gp, lp, ivec3( 0, 0, 1));
+    float ax0 = (c.axon_dst0 < 4096u) ? PoolIn[c.axon_dst0].act : 0.0;
+    float ax1 = (c.axon_dst1 < 4096u) ? PoolIn[c.axon_dst1].act : 0.0;
+
+    float sum = 0.0;
+    sum += ternaryAdd(c.w_local_packed, 0, a0);
+    sum += ternaryAdd(c.w_local_packed, 1, a1);
+    sum += ternaryAdd(c.w_local_packed, 2, a2);
+    sum += ternaryAdd(c.w_local_packed, 3, a3);
+    sum += ternaryAdd(c.w_local_packed, 4, a4);
+    sum += ternaryAdd(c.w_local_packed, 5, a5);
+    sum += ternaryAdd(c.w_local_packed, 6, ax0);
+    sum += ternaryAdd(c.w_local_packed, 7, ax1);
+
+    float new_act = tanh(sum * 0.65);
+    if (isnan(new_act) || isinf(new_act)) {
+        new_act = 0.0;
+        atomicAdd(stats.nan_count, 1u);
+    }
+
+    // Local Predictive Error & 3D Morphogen Gradient
+    float e0 = readNbrErr(gp, lp, ivec3(-1, 0, 0));
+    float e1 = readNbrErr(gp, lp, ivec3( 1, 0, 0));
+    float e2 = readNbrErr(gp, lp, ivec3( 0,-1, 0));
+    float e3 = readNbrErr(gp, lp, ivec3( 0, 1, 0));
+    float e4 = readNbrErr(gp, lp, ivec3( 0, 0,-1));
+    float e5 = readNbrErr(gp, lp, ivec3( 0, 0, 1));
+
+    float new_err;
+    if (role == 3u) {
+        new_err = pc.target_out - new_act;
+        atomicAdd(stats.err_accum_q16, uint(clamp(abs(new_err), 0.0, 4.0) * 65536.0));
+        atomicAdd(stats.err_samples, 1u);
+    } else {
+        // Predictive Coding propagation from downstream (+X) and lateral neighbors
+        float back_err = (e1 * 0.50 + (e0 + e2 + e3 + e4 + e5) * 0.10);
+        new_err = clamp(back_err * (1.0 - new_act * new_act) + 0.05 * (new_act - c.act), -2.0, 2.0);
+    }
+
+    c.morph_x = abs(e1) - abs(e0) + 0.15;
+    c.morph_y = abs(e3) - abs(e2);
+    c.morph_z = abs(e5) - abs(e4);
+    c.act = new_act;
+    c.pred_err = new_err;
+    c.trace = 0.78 * c.trace + 0.22 * abs(new_act);
+
+    PoolOut[idx] = c;
+}

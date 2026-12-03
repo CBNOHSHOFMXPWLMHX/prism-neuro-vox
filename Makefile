@@ -29,7 +29,7 @@ else
 	$(error Neither glslc nor glslangValidator found! Install shaderc or glslang.)
 endif
 
-$(TARGET): src/main_deploy.c include/neuro_vox.h | $(BUILD_DIR)
+$(TARGET): src/main_deploy.c include/neuro-vox.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) src/main_deploy.c -o $(TARGET) $(LDFLAGS)
 
 verify: all

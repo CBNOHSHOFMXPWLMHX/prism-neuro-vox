@@ -160,3 +160,57 @@ stage,phys_step,active,o0_saved_pct,born,pruned,synapses,goals,collisions,avg_re
 - `logs/pictures/v32_flight3d_s202_0_before_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
 - `logs/pictures/v32_flight3d_s202_1_trained_brain.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
 - `logs/pictures/v32_flight3d_s202_1_trained_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+
+## 6. Seed `101` 3D Surgery Run & 7x 1080p Renders (`logs/run_v32_surgery3d_s101.txt`, `2026-12-03 18:56 +03:00`)
+- **Command (`test/commands.md`):**
+  `RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 ./build/prism-neuro-vox --steps 10240 --rec-steps 6144 --max 320 --seed 101 --lesion-pct 35 --lesion-mode focal --quiet-csv --verify --render-prefix logs/pictures/v32_surgery3d_s101 | tee logs/run_v32_surgery3d_s101.txt`
+- **Thermal & Memory (`seed=101` surgery):**
+  - Pre-Run: RAM `total=3338`, `used=1938`, `free=263`, `available=1399` MB; dGPU `43.0°C` (`43000` m°C)
+  - Post-Run: RAM `total=3338`, `used=1912`, `free=247`, `available=1426` MB; dGPU `amdgpu-pci-0100` `+49.0°C` (`sclk: 600 MHz`, `mclk: 300 MHz`, `vddgfx: 1.12 V`); iGPU `amdgpu-pci-0008` `+50.0°C`; CPU `k10temp-pci-00c3` `+47.6°C`; `fam15h_power-pci-00c4` `34.21 W`
+```text
+[PRISM-NEURO-VOX v3.2 3D DYNAMIC FLIGHT] GPU: AMD Radeon R7 M360 (RADV ICELAND) (type=2, tsPeriod=37.04 ns) | seed=101 | steps=10240+6144 | max=320
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=192 (DynAst=5) | AvgReward=-1.749 | AvgClr=1.18
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=54(S:49,D: 5) | Path3D= 72.8 | ZSpan= 0.3 | Vol3D=    91 | Slalom= 7 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=58(S:58,D: 0) | Path3D= 71.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom=14 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=49(S:49,D: 0) | Path3D= 73.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=31(S:31,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_0_before_flight3d.png (1920x1080, 1024 pts)
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=3 | Cols=36 (DynAst=1) | AvgReward=-0.061 | AvgClr=1.33
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols= 2(S: 2,D: 0) | Path3D= 74.2 | ZSpan= 5.3 | Vol3D=  1445 | Slalom= 8 | -> 3D_EXPLORER
+  ep1: Goals= 1 | Cols= 9(S: 9,D: 0) | Path3D= 88.3 | ZSpan= 5.1 | Vol3D=  1619 | Slalom= 0 | -> 3D_NAVIGATOR
+  ep2: Goals= 0 | Cols=19(S:18,D: 1) | Path3D= 86.2 | ZSpan= 4.9 | Vol3D=  1041 | Slalom=43 | -> WALL_GRINDER
+  ep3: Goals= 2 | Cols= 6(S: 6,D: 0) | Path3D= 85.9 | ZSpan= 6.3 | Vol3D=  1892 | Slalom= 0 | -> 3D_SLALOM
+[TOPOLOGY STAGE1] Layers X4..X9: [9 | 45, 61, 80, 78 | 6] | Axons(to_in=190, internal=309) | RelayBias(0:82, +:39, mid:88, deep:55)
+[VERIFY STAGE1] Active=279 (stats=279) | LongAxons=499 | NaN/Inf=0 | 100% PASS
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_1_trained_brain.png | GPU=10.36 ms | Active=279
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_1_trained_flight3d.png (1920x1080, 1024 pts)
+[LESION] Mode=FOCAL_STROKE | Ablated=92/264 relays (34.8%) -> Centroid O(0) | Crater X5..X8=[18,28,28,18] | ActiveNow=187
+[POST_STROKE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=159 (DynAst=0) | AvgReward=-1.426 | AvgClr=0.82
+[POST_STROKE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=37(S:37,D: 0) | Path3D= 63.7 | ZSpan= 8.1 | Vol3D=   133 | Slalom= 0 | -> WALL_GRINDER
+  ep1: Goals= 0 | Cols=39(S:39,D: 0) | Path3D= 65.3 | ZSpan= 1.7 | Vol3D=    27 | Slalom= 0 | -> SPIN_TRAP
+  ep2: Goals= 0 | Cols=36(S:36,D: 0) | Path3D= 64.5 | ZSpan= 7.7 | Vol3D=   175 | Slalom= 0 | -> WALL_GRINDER
+  ep3: Goals= 0 | Cols=47(S:47,D: 0) | Path3D= 65.4 | ZSpan= 2.1 | Vol3D=    51 | Slalom= 0 | -> SPIN_TRAP
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_2_crater_brain.png | GPU=10.09 ms | Active=187
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_2_crater_flight3d.png (1920x1080, 1024 pts)
+[HEALED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=2 | Cols=60 (DynAst=24) | AvgReward=-0.402 | AvgClr=1.47
+[HEALED 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols=17(S:13,D: 4) | Path3D= 78.3 | ZSpan= 5.3 | Vol3D=   278 | Slalom= 0 | -> 3D_DRIFTER
+  ep1: Goals= 0 | Cols=15(S: 8,D: 7) | Path3D= 81.0 | ZSpan= 2.5 | Vol3D=   266 | Slalom=10 | -> 3D_DRIFTER
+  ep2: Goals= 1 | Cols=10(S: 6,D: 4) | Path3D= 82.5 | ZSpan= 6.3 | Vol3D=  1287 | Slalom=35 | -> 3D_NAVIGATOR
+  ep3: Goals= 0 | Cols=18(S: 9,D: 9) | Path3D= 85.6 | ZSpan= 1.4 | Vol3D=   347 | Slalom=10 | -> WALL_GRINDER
+[TOPOLOGY STAGE2] Layers X4..X9: [9 | 43, 58, 74, 76 | 6] | Axons(to_in=174, internal=281) | RelayBias(0:77, +:25, mid:47, deep:102) | CraterRefilled=81/92 (88.0%)
+[VERIFY STAGE2] Active=266 (stats=266) | LongAxons=455 | NaN/Inf=0 | 100% PASS
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_3_healed_brain.png | GPU=10.32 ms | Active=266
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v32_surgery3d_s101_3_healed_flight3d.png (1920x1080, 1024 pts)
+[V30 SUMMARY] seed=101 | Base(G=0,C=192,Dyn=5) -> Trained3D(G=3,C=36,Dyn=1,R=-0.061,Clr=1.33) | Active=266 | GPU=4961.5 ms (0.485 ms/pstep) | Stroke-92(G=0,C=159) -> Healed(G=2,C=60,Refill=81/92,RecGPU=2969.6 ms)
+```
+- `logs/pictures/v32_surgery3d_s101_0_before_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_1_trained_brain.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_1_trained_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_2_crater_brain.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_2_crater_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_3_healed_brain.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v32_surgery3d_s101_3_healed_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`

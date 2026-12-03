@@ -1,138 +1,224 @@
-# PRISM-NEURO-VOX (Vertical Slice v0.1)
+# 🧠 PRISM-NEURO-VOX
 
-**Hardware-Native Morphogenetic 3D Neural Tissue on Vulkan Compute (GCN 1.2 / Wave64)**
+**Zero-Multiply, Self-Growing 3D Ternary Neural Tissue on Bare-Metal Vulkan Compute**  
+*No Backpropagation · No Supervised Labels (v2+) · No PyTorch/CUDA · Pure C11 + 4 GLSL Compute Shaders*
 
-Минимальный автономный прототип растущей и самоструктурирующейся 3D-нейросети внутри разреженной воксельной сетки `16x16x16` (4 096 слотов × 64 байта = **256 КБ VRAM**).
+> Growing 14–18 KB living 3D brains from 10–18 bare I/O seeds directly inside GDDR3 on a **2015 AMD Radeon R7 M360 (384 cores, 3.3 GB Host RAM)** — solving 3-Bit Parity, recovering from 35% focal strokes, flying 6-DoF through moving 3D asteroids, and raytracing itself in **1080p at 46–100 FPS** with zero external libraries.
 
-### Архитектурные примитивы
-* **64B `NeuroMetaCluster` (`alignas(64)`):** один кэшлайн GCN 1.2 содержит активацию, eligibility trace, локальную ошибку предсказания, энергию, 8 тернарных весов BitNet `{-1, 0, +1}`, 8 shadow-весов `int8`, 2 дальних аксона и 3D-морфогенный градиент.
-* **Pass 1 (`neuro_step_lds.comp`):** `4x4x4 = 64` потока (ровно 1 Wave64) загружают активации и ошибки в **768 Б SRAM LDS**, пропускают пустые блоки за 1 такт через `subgroupBallot` (`v_ballot_b64`) и выполняют **Zero-Multiply BitNet** распространение импульсов + локальный Predictive Coding.
-* **Pass 2 (`neuro_morpho.comp`):** pull-based нейрогенез из пустоты **Centroid O(0)**, локальное обучение **Three-Factor Ternary Hebbian** (без Backprop), проброс дальних аксонов (Chemotaxis) и метаболический прунинг обратно в O(0).
-* **Smoke-тест:** пространственный XOR между входной гранью (`X=4`) и выходной (`X=11`) с честным замером GPU Timestamp Queries и проверкой `--verify`.
+![Live Split-Screen 1080p Showcase](logs/pictures/v33_cinema_s101_split_f085.png)
+*Left: GPU-raytraced 6-DoF drone dodging dynamic 3D asteroids with 7 live lidar beams (`v3.3`). Right: The exact 278-cluster 64B ternary cortex controlling it in real time (`21.52 ms/frame` / `46.5 FPS` @ 1920×1080 on R7 M360).*
 
 ---
 
-## Target Hardware & Host Constraints
+## ⚡ Why This Exists
 
-* **Host Platform:** AMD Beema A6-6310 APU (4× Puma+ cores, 3.3 GB DDR3-1600) + **AMD Radeon R7 M360 dGPU (Topaz XT, GCN 1.2, 384 SP, 2 GB GDDR3, 14.4 GB/s)**.
-* **OS / Toolchain:** CachyOS Linux (`7.2.7-1-cachyos`), Clang/LLVM, Mesa RADV ACO (`vulkan-radeon`), Hyprland Wayland.
-* **Memory Budget:** `< 1 MB` total VRAM (`VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`), zero host swap pressure.
+Modern deep learning assumes static dense tensors, floating-point matrix multiplies, global backpropagation, and datacenter GPUs. **PRISM-NEURO-VOX** tests the opposite extreme:
 
----
-
-## 🤖 INSTRUCTIONS FOR AUTONOMOUS DEPLOYMENT AGENT
-
-Ты — автономный инженер-сборщик на целевом ноутбуке (**Beema Host**). Выполняй шаги **строго по порядку**. Любые поддельные метрики, заглушки или обход проверок **строго запрещены** (принцип «Тока чесна»).
-
-### Step 0: Hard Safety Guardrails (НЕ НАРУШАТЬ)
-1. **НЕ трогай Hyprland / Wayland и системные конфиги** (`/etc`, ядро, `sysctl`, модули ядра).
-2. **Всегда изолируй запуск на ядрах Head 2/3:** используй `taskset -c 2,3` (ядра 0 и 1 зарезервированы под Hyprland/ввод/звук).
-3. **Строго дискретный GPU (`Topaz XT`):** запрещено запускать бенчмарк на встроенной `Radeon R4 (Mullins)`. Если Vulkan выбирает iGPU, передавай `DRI_PRIME=1` или `MESA_VK_DEVICE_SELECT`.
-4. **Защита от GPU Reset (TDR):** не ставь размер батча внутри одного `vkQueueSubmit` больше `32`, а `--max` больше `4096`.
-5. **Контроль памяти и температур:** перед запуском проверь `free -m` (должно быть ≥ 400 MB `available`) и температуру GPU (`sensors` или `/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input`). Если температура dGPU выше `82°C` — прерви запуск и сообщи пользователю.
+1. **64-Byte Cache-Line Neurons:** Every cluster in the `16×16×16` 3D voxel cortex (`4,096` slots = `256 KB` total VRAM) is strictly aligned to a single GPU cache line (`sizeof(NeuroMetaCluster) == 64`).
+2. **Zero-Multiply Ternary Forward Pass:** Local and long-range synapses are packed as 2-bit BitNet weights `{-1, 0, +1}` with int8 hysteresis shadow accumulators.
+3. **Centroid O(0) Void Skipping:** Inactive 4×4×4 bricks are skipped in hardware via `GL_KHR_shader_subgroup_ballot` (`Wave64`), leaving `92–99.6%` of the grid empty until neurogenesis grows tissue where surprise demands it.
+4. **100% Local Biological Learning (Zero Backprop):**
+   - **Blind Morphogenesis:** Starts with `0` hidden relays and `0` axons (`10` I/O seeds for Parity/2D, `18` I/O seeds for 3D).
+   - **Direct Feedback Alignment (DFA) + Stochastic Ternary Hebbian Plasticity.**
+   - **Homeostatic Intrinsic Plasticity:** Automatically differentiates relays into sparse high-threshold non-linear detectors (`Octant-1.85` / `deep` clusters).
+   - **Blind Variance Chemotaxis:** Long-range axons autonomously hunt high-variance sensory and relay sources across layers `X4..X9`.
+   - **Cerebellar Causal Advantage (v2.2+):** Decoupled per-axis SPSA eliminates state-value confounding and RL spin-traps without any teacher targets.
+5. **100% GPU-Resident Pipeline + Zero-Dep 1080p Raytracer:** Physics, lidar, learning, morphogenesis, and Full HD tiled LDS raytracing (`~8 KB` SRAM/Wave64) all run in GDDR3 — plus a 60-line zero-dependency C11 RGB24 PNG encoder and zero-disk `ffmpeg` rawvideo pipe.
 
 ---
 
-### Step 1: Pre-Flight Environment Audit
-Выполни диагностику окружения и зафиксируй результаты:
+## 🏗️ System Architecture
 
-```bash
-uname -a
-clang --version | head -n 1
-command -v glslc || command -v glslangValidator || echo "MISSING_SHADER_COMPILER"
-vulkaninfo --summary 2>/dev/null | grep -E "deviceName|deviceType|apiVersion|driverInfo"
-free -m
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                     AMD Radeon R7 M360 (GCN 1.2 / RADV ACO)                  │
+│                                                                              │
+│  [1] shaders/neuro_step_lds.comp   ──► 6x Zero-Multiply 3D DAG forward ticks │
+│       (4x4x4 Wave64 + LDS + Ballot)    + Subtick 6: 3-Axis Dopamine DFA      │
+│                     │                                                        │
+│                     ▼                                                        │
+│  [2] shaders/agent_env.comp        ──► 6-DoF 3D Dynamic SDF Arena (20x20x11) │
+│       (1-thread GPU physics)           7-Ray 360° Lidar + 4 Moving Asteroids │
+│                                        + 3-Axis Cerebellar Causal Advantage  │
+│                     │                                                        │
+│                     ▼                                                        │
+│  [3] shaders/neuro_morpho.comp     ──► Blind Neurogenesis, Ternary Hebbian,  │
+│       (Local structural plasticity)    Intrinsic Plasticity, Chemotaxis,     │
+│                                        Metabolic Energy Pruning -> O(0) Void │
+│                     │                                                        │
+│                     ▼                                                        │
+│  [4] shaders/neuro_render_lds.comp ──► 1920x1080 Tiled LDS Raytracer (~8 KB) │
+│       (8x8 Wave64, 0 divergence)       Mode 0: Full 3D Brain (~10 ms/100 FPS)│
+│                                        Mode 1: Live Split-Screen (46.5 FPS)  │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Условия продолжения:**
-* Если отсутствуют `glslc` и `glslangValidator` — остановись и предложи установить пакет `shaderc` (`sudo pacman -S --needed shaderc vulkan-headers vulkan-icd-loader`), **не устанавливай пакеты без подтверждения**, если у тебя нет явного разрешения на `sudo`.
-* Убедись, что в выводе `vulkaninfo` присутствует дискретный GPU **Topaz XT / Radeon R7 M360** (`PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`) с `apiVersion >= 1.2`.
+### 64-Byte `NeuroMetaCluster` Memory Layout (`include/neuro-vox.h`)
+
+| Offset | Fields | Purpose |
+|---|---|---|
+| `0..15` | `act`, `trace`, `pred_err`, `energy` | Live activation, eligibility, local DFA error, metabolic budget |
+| `16..27` | `w_local_packed`, `w_lat_lo`, `w_lat_hi` | 8× 2-bit ternary weights `{-1,0,+1}` + 8× int8 shadow weights |
+| `28..35` | `axon_dst0`, `axon_dst1` | 2 dynamic long-range chemotaxis axons (`0xFFFFFFFF` = unattached) |
+| `36..47` | `morph_x`, `morph_y`, `morph_z` | EMA mean, EMA variance/info score, error magnitude |
+| `48..63` | `flags_role`, `active_mask`, `seed_hash`, `crc32c` | Role, homeostatic bias tag/shadow, age, bitmask, spatial PRNG, integrity |
 
 ---
 
-### Step 2: Source Integrity & Shader Path Verification
-1. Проверь наличие файлов:
-   * `include/neuro_vox.h`
-   * `shaders/neuro_step_lds.comp`
-   * `shaders/neuro_morpho.comp`
-   * `src/main_deploy.c`
-   * `Makefile`
-2. Проверь загрузку `.spv` в `src/main_deploy.c`:
-   * Убедись, что `load_spv(dev, ...)` читает пути через макрос `SHADER_DIR`:
-     ```c
-     #ifndef SHADER_DIR
-     #define SHADER_DIR "build"
-     #endif
-     // ...
-     VkShaderModule smStep  = load_spv(dev, SHADER_DIR "/neuro_step_lds.spv");
-     VkShaderModule smMorph = load_spv(dev, SHADER_DIR "/neuro_morpho.spv");
-     ```
-   * Если в `src/main_deploy.c` прописаны старые пути без `SHADER_DIR`, аккуратно пропатчь эти две строки перед сборкой.
-3. Проверь, что `_Static_assert(sizeof(NeuroMetaCluster) == 64, ...)` проходит без предупреждений компилятора.
+## 🖥️ Reference Hardware & Thermal Envelope
+
+All numbers below were measured on real bare-metal hardware (no simulation estimates, `0 NaN/Inf`, `100% PASS` topology verification across every run):
+
+| Component | Specification / Measured Envelope |
+|---|---|
+| **Discrete GPU** | AMD Radeon R7 M360 (`RADV ICELAND` / Topaz XT, GCN 1.2, `tsPeriod = 37.04 ns`) |
+| **Host System** | AMD Beema APU, `3338 MB` total RAM, Arch/Linux, `RADV_PERFTEST=aco DRI_PRIME=1` |
+| **Toolchain** | `clang 23.1.4` (`-std=c11 -Wall -Wextra`, **0 errors, 0 warnings**), `glslc` (`vulkan1.2`) |
+| **Dependencies** | `-lvulkan -lm` only (optional `ffmpeg` CLI for direct MP4 streaming) |
+| **Thermals & Power** | dGPU `48–56°C`, CPU `46–55°C`, total package `24–39 W` |
+| **Compute Speed** | `~0.44–0.49 ms` per full 3D physics step (6 forward ticks + 3D SDF + DFA + morphogenesis) |
+| **1080p Render Speed** | **`9.62–10.41 ms`** full 3D brain (**~98–104 FPS**), **`21.52 ms`** live split-screen (**46.5 FPS**) |
 
 ---
 
-### Step 3: Clean Build
-Собери шейдеры в SPIR-V 1.2 и бинарник через Clang:
+## 📊 Experimental Milestones (`v1.0 → v3.3`)
 
+### 1. Blind-Seed 3-Bit Parity & 35% Focal Stroke Regeneration (`v1.0.1` / `v1.1`)
+
+Starting from **10 bare I/O clusters** (`6` inputs on `X=4`, `4` outputs on `X=9`, `0` relays, `0` axons), the tissue grows a non-linear 3D detector core solving all 8 octants of 3-Bit Parity (`100%` frozen eval, `lr=0`). Then **35% of the central cortex** around `(6.5, 7.5, 7.5)` is ablated back into Centroid O(0) void and left to regenerate.
+
+**Result: `6/6` blind seeds (`100%`) recovered to `8/8` accuracy in `0.53–1.12 s` of GPU time.**
+
+| Blind Seed | Stage 1 (Pre-Stroke) | 35% Focal Stroke | Healed `8/8` Time (GPU) | Final Active | Crater Refilled | Notable Effect |
+|---|---|---|---|---|---|---|
+| `505` | `7/8` (`MAE 0.566`) | `-71` → `4/8` | `+5120 st` (**`533.5 ms`**) | `299` (`0.544`) | `98.6%` (`70/71`) | **Therapeutic Stroke** (`7/8 → 8/8`) |
+| `303` | `8/8` (`0.471`, `585.7 ms`) | `-102` → `4/8` | `+5632 st` (**`587.9 ms`**) | `300` (`0.533`) | **`100.0%`** (`102/102`) | Symmetric regrowth time |
+| `1337` | `8/8` (`0.584`, `635.8 ms`) | `-102` → `4/8` | `+7168 st` (`745.8 ms`) | `300` (`0.551`) | `99.0%` (`101/102`) | Better MAE post-stroke |
+| `202` | `6/8` (`MAE 0.514`) | `-73` → `4/8` | `+7680 st` (`800.3 ms`) | `300` (`0.641`) | **`100.0%`** (`73/73`) | **Therapeutic Stroke** (`6/8 → 8/8`) |
+| `101` | `8/8` (`0.642`, `902.0 ms`) | `-102` → `4/8` | `+8192 st` (`852.0 ms`) | **`253`** (`0.481`) | `95.1%` (`97/102`) | Leaner & sharper post-stroke |
+| `404` | `8/8` (`0.534`, `639.4 ms`) | `-101` → **`1/8`** | `+10752 st` (`1115.2 ms`) | **`211`** (`0.551`) | `82.2%` (`83/101`) | Survived catastrophic `1/8` drop |
+
+| Healthy `8/8` (`300` clusters) | Focal 35% Crater (`198` clusters, `4/8`) | Healed `8/8` (`233` clusters, `86.3%` refill) |
+|---|---|---|
+| ![Healthy Brain](logs/pictures/v11_surgery_s101_1_healthy.png) | ![Crater Brain](logs/pictures/v11_surgery_s101_2_crater.png) | ![Healed Brain](logs/pictures/v11_surgery_s101_3_healed.png) |
+
+*(36-frame 360° 1080p orbit rendered in `365.39 ms` total GPU time / `98.5 FPS`: [`logs/pictures/brain_v11_orbit.mp4`](logs/pictures/brain_v11_orbit.mp4))*
+
+---
+
+### 2. Embodied 2D SDF Slalom & Mid-Flight Neurosurgery (`v2.2` / `v2.3`)
+
+Transitioning from boolean logic to closed-loop embodied RL (`0` teacher labels). Adding **Cerebellar Causal Advantage** (`v2.2`) eliminated the naive TD spin-trap and unlocked aggressive high-speed pillar slalom (`1,024` frozen eval steps, `lr=0, eps=0`, `~3.7 s` GPU training):
+
+| Blind Seed (`v2.2`) | Untrained Baseline (`Goals / Cols / Rew`) | Trained Brain (`Goals / Cols / Rew`) | Active / `deep` | Peak Episode Audit |
+|---|---|---|---|---|
+| **`202`** 🥇 | `2 / 132 / -0.739` | **`20 / 13 / +0.937`** (`×10` goals, `÷10` cols!) | `265 / 102` | `ep2: 5G / 1C` (`SLALOM_NAV`), `ep3: 6G / 3C` |
+| **`303`** 🥈 | `3 / 141 / -0.613` | **`20 / 38 / +0.685`** | `252 / 103` | `5` goals in every single episode |
+| **`101`** | `3 / 162 / -0.808` | **`13 / 63 / +0.332`** | `222 / 81` | `ep1: 4G / 10C`, `ep3: 4G / 17C` |
+| **`404`** | `2 / 205 / -1.031` | **`8 / 44 / +0.187`** | `195 / 96` | `ep2: 0G / 2C` (`EXPLORER`) |
+
+**Mid-Flight 35% Focal Stroke (`v2.3`):** Ablating 35% of the central cortex induced textbook **motor hemineglect (`circling syndrome` / `SPIN_TRAP`, `0` goals in `5/5` runs)**. After `4,096` steps (`1.86 s` GPU) of live flight recovery, `seed 202` refilled `81.0%` of the crater and jumped **`4G → 0G (stroke) → 13G (healed)`**, while `seed 101` refilled `96.7%` and improved from `11G/91C (-0.068)` to **`12G/46C (+0.270)`**.
+
+| Healthy Cruise (`130` cl, `4G/14C`) | Post-Stroke Hemineglect (`88` cl, `0G/55C`) | Healed Slalom (`238` cl, `13G/53C`) |
+|---|---|---|
+| ![Healthy Arena](logs/pictures/v23_surgery_s202_1_healthy_arena.png) | ![Stroke Arena](logs/pictures/v23_surgery_s202_2_crater_arena.png) | ![Healed Arena](logs/pictures/v23_surgery_s202_3_healed_arena.png) |
+| ![Healthy 2D Brain](logs/pictures/v23_surgery_s202_1_healthy_brain.png) | ![Stroke 2D Brain](logs/pictures/v23_surgery_s202_2_crater_brain.png) | ![Healed 2D Brain](logs/pictures/v23_surgery_s202_3_healed_brain.png) |
+
+---
+
+### 3. 6-DoF 3D Dynamic Flight, Moving Asteroids & 360° Wing-Flank Radar (`v3.2` / `v3.3`)
+
+Scaling to a full `20×20×11` 3D volume with **3 vertical spires, 2 aerial horizontal beams at `Z=0`, and 4 orbiting 3D asteroids**, controlled by `18` blind I/O seeds (`12` sensors on `X=4`: 5 front/vertical lidar + 3D goal bearing + optical flow + 3 wing-flank `±90°` radar channels; `6` motor clusters on `X=9`: Yaw, FPV Angle-Mode Pitch, Throttle).
+
+- **360° Wing-Flank Radar (`v3.3` vs `v3.2`):** Slashed moving-asteroid collisions (`DynAst`) by **3.1×** across the 4-seed suite (`59 → 19`).
+- **Flawless Zero-Hit 3D Flight (`seed 303`):** `Base(0G, 177C, Dyn=4)` → **`Trained(7G, 20C, Dyn=3, AvgReward=+0.203, Clr=1.52)`**, with **`ep0: 2 Goals / 0 Static Hits / 0 Asteroid Hits`**.
+- **3D Mid-Flight Surgery (`v3.2`, `seed 101`):** A 35% focal stroke triggered severe **3D vertical corkscrew spins (`0G / 159C`)**; in `2.97 s` of GPU flight, the brain refilled **`88.0%` (`81/92`)** of its core and restored static collision avoidance **1:1 (`187 → 35 → 159 → 36`)**.
+
+| Blind Seed (`v3.3`) | Untrained 3D Baseline (`G / Cols / DynAst`) | Trained 6-DoF 3D (`G / Cols / DynAst`) | `AvgReward` / `Clr` | Active / Axons | Highlight |
+|---|---|---|---|---|---|
+| **`303`** 🏆 | `0 / 177 / 4` | **`7 / 20 / 3`** (`÷8.9` cols!) | **`+0.203`** / **`1.52`** | `294 / 518` | **`ep0: 2G / 0C (0S, 0D)` Flawless!** (`3× 3D_SLALOM`) |
+| **`101`** *(suite)* | `0 / 192 / 5` | `2 / 28 / 6` (`÷6.9` cols) | `-0.202` / `1.49` | `274 / 473` | `3×` fewer asteroid hits vs `v3.2` |
+| **`404`** | `0 / 200 / 2` | `2 / 45 / 10` (`÷4.4` cols) | `-0.309` / `1.46` | `275 / 474` | `2× 3D_NAVIGATOR`, `2×` fewer `DynAst` |
+| **`202`** | `0 / 158 / 4` | `2 / 86 / 0` | `-0.733` / `1.05` | `288 / 501` | **`0` dynamic asteroid collisions** in 1,024 steps |
+
+| 3D Flight Before (Flat 2D Rails) | 3D Post-Stroke Vertical Corkscrews | 3D Healed Flight (`88%` Core Refill) |
+|---|---|---|
+| ![3D Before](logs/pictures/v32_surgery3d_s101_0_before_flight3d.png) | ![3D Crater](logs/pictures/v32_surgery3d_s101_2_crater_flight3d.png) | ![3D Healed](logs/pictures/v32_surgery3d_s101_3_healed_flight3d.png) |
+
+| Live 1080p Split-Screen (`f170`) | 12-Sensor 6-DoF 3D Cortex (`11.08 ms`) | Triple-Panel 3D Flight Map (`v3.3`) |
+|---|---|---|
+| ![Split f170](logs/pictures/v33_cinema_s101_split_f170.png) | ![3D Brain v33](logs/pictures/v33_cinema_s101_1_trained_brain.png) | ![3D Map v33](logs/pictures/v33_cinema_s101_1_trained_flight3d.png) |
+
+🎥 **Full 1080p Live Split-Screen Video (`46.5 FPS` GPU raytrace, zero temp PNGs):** [`logs/pictures/prism_v33_live_split_s101_1080p.mp4`](logs/pictures/prism_v33_live_split_s101_1080p.mp4)
+
+---
+
+## 🛠️ Build & Reproduce
+
+### Requirements
+- Vulkan 1.2 compatible GPU + driver (tested on Mesa `RADV` ACO)
+- `clang` (or `gcc`), `glslc` (from `shaderc`), `make`
+- Optional: `ffmpeg` (only if using `--video-mp4`)
+
+### Compile
 ```bash
 make clean && make all
 ```
 
-**Критерии успеха сборки:**
-* `0` ошибок и `0` предупреждений компилятора (`-Wall -Wextra`).
-* Созданы файлы: `build/neuro_step_lds.spv`, `build/neuro_morpho.spv`, `build/prism-neuro-vox`.
-* Если `glslc`/`glslangValidator` ругается на расширение `GL_KHR_shader_subgroup_ballot` — убедись, что передан флаг `--target-env=vulkan1.2` (в Vulkan 1.2 subgroup ballot входит в core SPIR-V 1.3+).
-
----
-
-### Step 4: Bare-Metal Deployment & Verification Run
-Запусти верификационный прогон на дискретном **Topaz XT** с экранированием CPU на ядрах 2 и 3:
-
+### Run 6-DoF 3D Dynamic Flight + Live 1080p Split-Screen MP4 (`v3.3`)
 ```bash
+mkdir -p logs/pictures
+
+# Flawless zero-hit showcase (seed 303) + 256-frame 1080p split-screen MP4
 RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 1024 --max 2048 --verify \
-  | tee logs/run_baseline.csv
+  ./build/prism-neuro-vox --steps 10240 --max 320 --seed 303 --quiet-csv --verify \
+  --render-prefix logs/pictures/v33_cinema_s303 \
+  --video-frames 256 --video-mp4 logs/pictures/prism_v33_live_split_s303_1080p.mp4
 ```
 
-*(Опционально, если на хосте активен Ring 0 драйвер `/dev/hetero_accel` и утилита DPM lock, запускай при заблокированных частотах Topaz XT, чтобы исключить троттлинг P-state на первом замере.)*
+### Run 3D Mid-Flight 35% Focal Surgery
+```bash
+RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
+  ./build/prism-neuro-vox --steps 10240 --rec-steps 6144 --max 320 --seed 101 \
+  --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
+  --render-prefix logs/pictures/v33_surgery3d_s101
+```
+
+### CLI Flags Reference
+| Flag | Default | Description |
+|---|---|---|
+| `--steps N` | `10240` | Stage 1 blind-seed development physics steps |
+| `--rec-steps N` | `0` | Stage 2 post-stroke regeneration steps (`>0` enables surgery) |
+| `--lesion-pct P` | `0` | Percentage of relay cortex ablated to Centroid O(0) (`e.g. 35`) |
+| `--lesion-mode M` | `focal` | `focal` (central 3D sphere crater) or `diffuse` (random ablation) |
+| `--max N` | `320` | Hard metabolic cluster cap (out of 4,096 grid slots) |
+| `--seed S` | `101` | Deterministic spatial PRNG seed |
+| `--render-prefix P` | `NULL` | Saves 1080p brain PNG, triple-panel 3D flight PNG, and split keyframes |
+| `--video-frames N` | `0` | Replays best frozen episode into live 1080p split-screen frames |
+| `--video-mp4 PATH` | `NULL` | Pipes raw RGBA frames directly into `ffmpeg` H.264 MP4 (zero disk temp) |
+| `--verify` | `off` | Full VRAM readback topology, axon, and `NaN/Inf` integrity audit |
+| `--quiet-csv` | `off` | Suppresses per-256-step CSV telemetry rows |
 
 ---
 
-### Step 5: Automated Pass/Fail Acceptance Gates
-Проанализируй `logs/run_baseline.csv` и проверь **6 жёстких критериев**:
+## 📁 Repository Layout
 
-| # | Критерий | Ожидаемое значение (PASS) | Действие при FAIL |
-|---|---|---|---|
-| 1 | **Целевой GPU** | В заголовке лога `type=2` (`DISCRETE_GPU`, Topaz XT / R7 M360) | Перезапусти с `MESA_VK_DEVICE_SELECT` на Topaz XT |
-| 2 | **Целостность ткани** | Строка `[VERIFY]` содержит `NaN/Inf=0` и `100% PASS` (`Active == stats`) | Зафиксируй баг, проверь ping-pong барьеры |
-| 3 | **Нейрогенез (Рост)** | `total_born > 0` и `active` вырос относительно стартовых `30` | Проверь `growth_thresh` / `inCorridor` |
-| 4 | **Гомеостаз & O(0) Прунинг** | `total_pruned > 0` и `active < max_clusters (2048)` | Зафиксируй: риск перероста («рак ткани») или вымирания |
-| 5 | **Wave64 Ballot Zero-Skip** | `wave64_skips > 0` (из 64 воркгрупп пустые блоки пропускаются) | Проверь `subgroupBallot` в `neuro_step_lds.comp` |
-| 6 | **Честная латентность GPU** | `gpu_ms_step` стабилен (`< 0.50 ms/step` на Topaz XT) | Проверь DPM частоты GPU и отсутствие fallback на llvmpipe |
-
----
-
-### Step 6: Troubleshooting Playbook (для агента)
-* **`VK_ERROR_INCOMPATIBLE_DRIVER` / `llvmpipe` выбран вместо Topaz XT:**
-  Проверь `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json` и `ls /dev/dri/renderD*`.
-* **Выбрана встроенная R4 (`Mullins`) вместо дискретной R7 M360 (`Topaz XT`):**
-  Убедись, что в `main_deploy.c` цикл выбора устройства ищет `VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU` и передан `DRI_PRIME=1`.
-* **Ошибка компиляции `isnan`/`isinf` в C:**
-  Убедись, что подключён `<math.h>` и передан `-lm` в `LDFLAGS`.
-* **Мёртвая сеть (`total_born == 0`) или взрыв к `2048` (`total_pruned == 0`):**
-  **Не меняй алгоритмическую суть без отчёта.** Сначала сохрани исходный `logs/run_baseline.csv`, затем в отчёте предложи конкретные корректировки гиперпараметров (`lr`, `growth_thresh`, `prune_thresh`) для следующей итерации.
+```text
+├── include/neuro-vox.h          # 64B NeuroMetaCluster + 256B AgentState contracts
+├── shaders/
+│   ├── neuro_step_lds.comp      # Zero-multiply 3D ternary DAG + LDS + Wave64 ballot + DFA
+│   ├── neuro_morpho.comp        # Blind neurogenesis, intrinsic plasticity, chemotaxis, pruning
+│   ├── agent_env.comp           # 6-DoF 3D dynamic SDF world, 7-ray 360° lidar, 3-axis SPSA
+│   └── neuro_render_lds.comp    # Dual-mode 1080p tiled LDS raytracer (Brain & Live Split-Screen)
+├── src/main_deploy.c            # Bare-metal Vulkan host, zero-dep PNG writer, trajectory forensics
+├── logs/pictures/               # Verified 1080p PNG triptychs & MP4 videos
+└── Makefile                     # Zero-dependency C11 + SPIR-V build
+```
 
 ---
 
-### Step 7: Required Final Report Format
-После выполнения шагов 1–5 выдай пользователю компактный отчёт строго в таком формате:
+## 🔬 Honest Engineering Notes
 
-1. **Hardware & Build Status:** обнаруженный GPU (`deviceName`, `type`), компиляторы, статус `make all` (`PASS/FAIL`).
-2. **Verify Gate:** полная строка `[VERIFY] ...` из лога.
-3. **Dynamics Summary (Start vs Mid vs End):**
-   * Step 16: `active`, `o0_saved_pct`, `synapses`, `avg_err`, `gpu_ms_step`
-   * Step 512: `active`, `o0_saved_pct`, `born`, `pruned`, `synapses`, `avg_err`, `gpu_ms_step`
-   * Step 1024: `active`, `o0_saved_pct`, `born`, `pruned`, `synapses`, `avg_err`, `wave64_skips`, `gpu_ms_step`
-4. **Honest Diagnosis:** падает ли `avg_err`, работает ли гомеостаз роста/прунинга, какие параметры стоит подкрутить в v0.2.
-5. **Thermal / Memory Check:** свободная RAM и температура dGPU после прогона.
+- **Why `RADV_PERFTEST=aco`?** Mesa's ACO compiler produces tightly scheduled Wave64 GCN 1.2 code for the 8 KB LDS raytracer and `subgroupBallot` paths without spilling registers.
+- **Stochasticity across runs:** Because neurogenesis and blind chemotaxis depend on atomic race order across 64 concurrent Wave64 workgroups, exact cluster counts vary slightly between runs of the same seed while macro-behavior (collision suppression, 3D altitude mastery, post-stroke regeneration) stays consistent across blind seeds.
+- **Zero cherry-picked physics:** Every reported metric (`Goals`, `Cols`, `DynAst`, `AvgReward`) is measured under strict **Frozen Eval** (`lr = 0`, `eps = 0`, `PoolA` backed up and restored) across 4 corner starts at opposite altitudes (`Z = ±2.8..±3.2`).

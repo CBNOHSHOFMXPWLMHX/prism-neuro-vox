@@ -119,12 +119,12 @@ vec2 pickGoal(vec2 p, inout uint rng) {
     return GOAL_SPOTS[start];
 }
 
-// Чистая скалярная физическая награда R(s, a) — общая для реального мира и мозжечковой пробы
+// Чистая физическая награда R(s, a) с Apex-Braking (сброс тяги зажимает радиус поворота!)
 float evalStepReward(vec2 p, float h, vec2 g,
                      float prevDist, float prevSdf, float prevCos, float prevLC,
                      float steer, float thr) {
-    float nh = h + 0.24 * steer;
-    float nv = 0.24 + 0.14 * thr; // [0.10 .. 0.38]
+    float nh = h + (0.28 - 0.06 * thr) * steer; // Торможение -> более резкий вираж!
+    float nv = 0.24 + 0.14 * thr;               // [0.10 .. 0.38]
     vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
     float nsdf = arenaSdf(np);
     float crashed = (nsdf < 0.48) ? 1.0 : 0.0;
@@ -135,9 +135,8 @@ float evalStepReward(vec2 p, float h, vec2 g,
     float newLC = castLidar(np, nh);
     float hitGoal = (ndist < 1.35) ? 1.0 : 0.0;
 
-    // Нелинейное переключение: когда столб близко — приоритет оптического потока лидара, когда чисто — курс на маяк!
-    float loomUrg = smoothstep(0.25, -0.55, prevLC);
-    float sdfUrg  = smoothstep(1.65,  0.55, prevSdf);
+    float loomUrg = smoothstep(0.30, -0.55, prevLC);
+    float sdfUrg  = smoothstep(1.75,  0.55, prevSdf);
     float painUrg = max(loomUrg, sdfUrg);
 
     float progress   = clamp((prevDist - ndist) / 0.38, -1.0, 1.0);
@@ -145,10 +144,16 @@ float evalStepReward(vec2 p, float h, vec2 g,
     float clearDelta = clamp((nsdf - prevSdf) * 3.0, -1.0, 1.0);
     float loomRelief = clamp((newLC - prevLC) * 2.5, -1.0, 1.0);
 
-    return (1.0 - 0.72 * painUrg) * (1.80 * progress + 1.65 * alignDelta)
-         + (0.15 + 0.85 * painUrg) * (1.65 * clearDelta + 1.90 * loomRelief)
-         + 5.00 * hitGoal
-         - 2.60 * crashed
+    // Мягкая аура близости + торможение на апексе: убивает чирканье бортом о колонны!
+    float proxPen    = smoothstep(1.15, 0.48, nsdf);
+    float brakeBonus = -painUrg * 0.42 * max(thr, 0.0);
+
+    return (1.0 - 0.72 * painUrg) * (1.85 * progress + 1.65 * alignDelta)
+         + (0.15 + 0.85 * painUrg) * (1.75 * clearDelta + 1.95 * loomRelief)
+         + brakeBonus
+         - 0.70 * proxPen
+         + 5.50 * hitGoal
+         - 2.80 * crashed
          - 0.12 * steer * steer;
 }
 
@@ -182,22 +187,21 @@ void main() {
         return;
     }
 
-    // --- PHASE 1: ФИЗИКА + CEREBELLAR CAUSAL ADVANTAGE (ZERO STATE CONFOUNDING!) ---
+    // --- PHASE 1: ФИЗИКА + CEREBELLAR CAUSAL ADVANTAGE ---
     if (pc.phase == 1u) {
         vec2  p = vec2(ag.px, ag.py);
-        vec2  g = vec2(ag.goal_x, ag.goal_y);
+        vec2  g_orig = vec2(ag.goal_x, ag.goal_y);
+        vec2  g = g_orig;
         float h = ag.heading;
         float prevLC = ag.cur_sens[1];
 
         float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
         float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
 
-        // Отражаем пробу внутрь [-1, 1], чтобы моторная кора не залипала в насыщении
         float dS = 0.0, dT = 0.0;
         if (pc.eval_mode == 0u) {
             float uS = randSym(rng);
             float uT = randSym(rng);
-            // Минимальная амплитуда зонда 0.35 * eps_scale -> чистый сигнал без деления на 0
             dS = ((uS >= 0.0) ? (0.35 + 0.65 * uS) : (-0.35 + 0.65 * uS)) * pc.eps_scale;
             dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * pc.eps_scale;
             if (steerRaw + dS >  1.0 || steerRaw + dS < -1.0) dS = -dS;
@@ -209,13 +213,13 @@ void main() {
         float actual_dS = steer - steerRaw;
         float actual_dT = thr   - thrRaw;
 
-        // 1. Реальный шаг в SDF-мире
-        float nh = h + 0.24 * steer;
+        // 1. Реальный шаг в SDF-арене (бит-в-бит та же кинематика, что и в evalStepReward!)
+        float nh = h + (0.28 - 0.06 * thr) * steer;
         float nv = 0.24 + 0.14 * thr;
         vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
         float nsdf = arenaSdf(np);
 
-        float r_real = evalStepReward(p, h, g, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer, thr);
+        float r_real = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer, thr);
 
         float eventCode = 0.0;
         if (nsdf < 0.48) {
@@ -237,21 +241,16 @@ void main() {
             ag.goal_y = g.y;
         }
 
-        // 2. Мозжечковый причинный Advantage (развязка руля и тяги, 0% фонового шума!)
+        // 2. Мозжечковый причинный Advantage (0% state-value confounding!)
         float errS = 0.0, errT = 0.0;
-        if (pc.eval_mode == 0u) {
-            float r_base = evalStepReward(p, h, vec2(ag.goal_x, ag.goal_y),
-                                          ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thrRaw);
-            // Для честного сравнения при сборе маяка используем исходную точку маяка g_orig
-            vec2 g_orig = (eventCode > 0.5) ? (np) : vec2(ag.goal_x, ag.goal_y);
-            if (eventCode <= 0.5) {
-                float r_s = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer,    thrRaw);
-                float r_t = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thr);
-                float gS = (abs(actual_dS) > 0.03) ? ((r_s - r_base) / actual_dS) : 0.0;
-                float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
-                errS = clamp(gS * 0.85, -1.8, 1.8);
-                errT = clamp(gT * 1.25, -1.8, 1.8);
-            }
+        if (pc.eval_mode == 0u && eventCode <= 0.5) {
+            float r_base = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thrRaw);
+            float r_s    = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer,    thrRaw);
+            float r_t    = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thr);
+            float gS = (abs(actual_dS) > 0.03) ? ((r_s - r_base) / actual_dS) : 0.0;
+            float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
+            errS = clamp(gS * 0.85, -1.8, 1.8);
+            errT = clamp(gT * 1.25, -1.8, 1.8);
         }
 
         ag.err_steer = errS;

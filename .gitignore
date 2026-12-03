@@ -1,0 +1,7 @@
+build/
+*.spv
+*.o
+prism-neuro-vox
+logs/*.csv
+logs/*.log
+.DS_Store

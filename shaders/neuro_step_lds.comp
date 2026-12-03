@@ -17,11 +17,24 @@ layout(std430, binding = 2) coherent  buffer BufStats {
     uint active_count, total_born, total_pruned, nan_count;
     uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
 } stats;
+layout(std430, binding = 3) readonly  buffer BufAgent {
+    float px, py, pz, yaw;
+    float pitch, speed, goal_x, goal_y;
+    float goal_z, prev_dist, prev_min_sdf, prev_cos_goal;
+    float prev_lC, baseline_r, last_r, last_td;
+    float err_yaw, err_pitch, err_thr, sim_time;
+    float cur_sens[12];
+    float next_sens[12];
+    float next_px, next_py, next_pz, next_yaw;
+    float next_pitch, next_speed, reward_accum, dist_accum;
+    float min_sdf_accum, z_span_accum, pad0, pad1;
+    uint  goals_hit, collisions, dyn_collisions, steps_done;
+    uint  rng_state, traj_count, episode_step, eval_mode;
+} ag;
 
 layout(push_constant) uniform Push {
-    float in0, in1, in2, target_out, lr;
-    float growth_thresh, prune_thresh;
-    uint  step_idx, max_clusters, pad0;
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, pad0, pad1;
 } pc;
 
 shared float s_act[64];
@@ -66,7 +79,7 @@ void main() {
     uint lid = uint(lp.x) + (uint(lp.y) << 2u) + (uint(lp.z) << 4u);
 
     NeuroMetaCluster c = PoolIn[idx];
-    uint role   = c.flags_role & 3u;
+    uint role = c.flags_role & 3u;
 
     s_act[lid] = c.act;
     s_err[lid] = c.pred_err;
@@ -80,7 +93,7 @@ void main() {
     barrier();
 
     if (s_anyActive == 0u) {
-        if (lid == 0u) atomicAdd(stats.ballot_skipped, 1u);
+        if (lid == 0u && pc.subtick == 6u) atomicAdd(stats.ballot_skipped, 1u);
         PoolOut[idx].flags_role = 0u;
         PoolOut[idx].act = 0.0;
         PoolOut[idx].pred_err = 0.0;
@@ -93,15 +106,15 @@ void main() {
         return;
     }
 
+    // --- 4x3 СЕНСОРНАЯ КОРА X=4 (y∈[5..8], z∈[6..8]) -> 12 3D + 360° ФЛАНГОВЫХ КАНАЛОВ ---
     if (role == 2u) {
-        // Шахматная 2x3 сенсорная грань на X=4 (y∈[6..8], z∈[7..8]) -> 3 живых бита (in0, in1, in2)
-        uint ch = uint((gp.y - 6) + (gp.z - 7)) % 3u;
-        float stim = (ch == 0u) ? pc.in0 : ((ch == 1u) ? pc.in1 : pc.in2);
+        uint ch = uint(gp.y - 5) + uint(gp.z - 6) * 4u;
+        float stim = (ch < 12u) ? ag.cur_sens[ch] : 0.0;
         c.act = stim;
         c.trace = 0.85 * c.trace + 0.15 * abs(stim);
-        if ((pc.step_idx & 15u) == 14u) {
-            c.morph_x = 0.875 * c.morph_x + 0.125 * stim;
-            c.morph_y = 0.875 * c.morph_y + 0.125 * abs(stim - c.morph_x);
+        if (pc.subtick == 6u) {
+            c.morph_x = 0.95 * c.morph_x + 0.05 * stim;
+            c.morph_y = 0.95 * c.morph_y + 0.05 * abs(stim - c.morph_x);
         }
         c.pred_err = 0.0;
         c.energy = 1.0;
@@ -109,7 +122,46 @@ void main() {
         return;
     }
 
-    // Строго направленный 3D DAG (dx < 0) -> 0 рекуррентных защёлок, устаканивание за 5 тиков
+    // --- SUBTICK 6: 3-ОСЕВОЙ ДОФАМИНОВЫЙ DFA (Yaw + Pitch + Throttle) ---
+    if (pc.subtick == 6u) {
+        float new_err;
+        if (role == 3u) {
+            if      (gp.y == 6) new_err = ag.err_yaw;
+            else if (gp.y == 7) new_err = ag.err_pitch;
+            else                new_err = ag.err_thr;
+            atomicAdd(stats.err_accum_q16, uint(clamp(abs(ag.last_td), 0.0, 4.0) * 65536.0));
+            atomicAdd(stats.err_samples, 1u);
+        } else {
+            float e0 = readNbrErr(gp, lp, ivec3(1,  0,  0));
+            float e1 = readNbrErr(gp, lp, ivec3(1,  1,  0));
+            float e2 = readNbrErr(gp, lp, ivec3(1, -1,  0));
+            float e3 = readNbrErr(gp, lp, ivec3(1,  0,  1));
+            float e4 = readNbrErr(gp, lp, ivec3(1,  0, -1));
+            float e5 = readNbrErr(gp, lp, ivec3(2,  0,  0));
+
+            float yA = ((c.seed_hash &  1u) != 0u) ? ag.err_yaw   : -ag.err_yaw;
+            float yB = ((c.seed_hash &  2u) != 0u) ? ag.err_yaw   : -ag.err_yaw;
+            float pA = ((c.seed_hash &  4u) != 0u) ? ag.err_pitch : -ag.err_pitch;
+            float pB = ((c.seed_hash &  8u) != 0u) ? ag.err_pitch : -ag.err_pitch;
+            float tA = ((c.seed_hash & 16u) != 0u) ? ag.err_thr   : -ag.err_thr;
+            float tB = ((c.seed_hash & 32u) != 0u) ? ag.err_thr   : -ag.err_thr;
+            float dfa = 0.24 * (yA + yB) + 0.24 * (pA + pB) + 0.08 * (tA + tB);
+            float back_err = e0 * 0.45 + (e1 + e2 + e3 + e4 + e5) * 0.11;
+            float combined = 0.35 * back_err + 0.65 * dfa;
+            float deriv = (c.act > 0.01) ? max(1.0 - c.act * c.act, 0.25) : 0.10;
+            new_err = clamp(combined * deriv, -2.0, 2.0);
+        }
+
+        c.morph_x = 0.95 * c.morph_x + 0.05 * c.act;
+        c.morph_y = 0.95 * c.morph_y + 0.05 * abs(c.act - c.morph_x);
+        c.morph_z = abs(new_err);
+        c.pred_err = new_err;
+        c.trace = 0.90 * c.trace + 0.10 * abs(c.act);
+        PoolOut[idx] = c;
+        return;
+    }
+
+    // --- SUBTICK 0..5: ZERO-MULTIPLY BITNET 3D DAG ---
     float a0 = readNbrAct(gp, lp, ivec3(-1,  0,  0));
     float a1 = readNbrAct(gp, lp, ivec3(-1, -1,  0));
     float a2 = readNbrAct(gp, lp, ivec3(-1,  1,  0));
@@ -119,8 +171,6 @@ void main() {
     float ax0 = (c.axon_dst0 < 4096u) ? PoolIn[c.axon_dst0].act : 0.0;
     float ax1 = (c.axon_dst1 < 4096u) ? PoolIn[c.axon_dst1].act : 0.0;
 
-    // Непрерывный гомеостатический порог покоя из flags_role[15:8] (int8 -> [-3.0 .. +3.0])
-    // Все 8 синаптических весов остаются 100% Zero-Multiply тернарными {-1, 0, +1}!
     int   biasSh  = bitfieldExtract(int(c.flags_role), 8, 8);
     float biasVal = float(biasSh) * 0.025;
 
@@ -134,54 +184,13 @@ void main() {
     sum += ternaryAdd(c.w_local_packed, 6, ax0);
     sum += ternaryAdd(c.w_local_packed, 7, ax1);
 
-    float rawAct = (role == 3u) ? tanh(sum * 0.85) : tanh(max(0.0, sum) * 0.90);
+    float rawAct = (role == 3u) ? tanh(sum * 0.70) : tanh(max(0.0, sum) * 0.90);
     float new_act = 0.10 * c.act + 0.90 * rawAct;
     if (isnan(new_act) || isinf(new_act)) {
         new_act = 0.0;
         atomicAdd(stats.nan_count, 1u);
     }
 
-    // Двойственный downstream-обход ошибок + 4-канальный DFA от 2x2 моторной коры X=9
-    float new_err;
-    if (role == 3u) {
-        new_err = pc.target_out - new_act;
-        if ((pc.step_idx & 15u) >= 12u) {
-            atomicAdd(stats.err_accum_q16, uint(clamp(abs(new_err), 0.0, 4.0) * 65536.0));
-            atomicAdd(stats.err_samples, 1u);
-        }
-    } else {
-        float e0 = readNbrErr(gp, lp, ivec3(1,  0,  0));
-        float e1 = readNbrErr(gp, lp, ivec3(1,  1,  0));
-        float e2 = readNbrErr(gp, lp, ivec3(1, -1,  0));
-        float e3 = readNbrErr(gp, lp, ivec3(1,  0,  1));
-        float e4 = readNbrErr(gp, lp, ivec3(1,  0, -1));
-        float e5 = readNbrErr(gp, lp, ivec3(2,  0,  0));
-
-        float o00 = PoolIn[flatIdx(ivec3(9, 7, 7))].pred_err;
-        float o10 = PoolIn[flatIdx(ivec3(9, 8, 7))].pred_err;
-        float o01 = PoolIn[flatIdx(ivec3(9, 7, 8))].pred_err;
-        float o11 = PoolIn[flatIdx(ivec3(9, 8, 8))].pred_err;
-        float dfa = 0.25 * (
-            (((c.seed_hash & 1u) != 0u) ? o00 : -o00) +
-            (((c.seed_hash & 2u) != 0u) ? o10 : -o10) +
-            (((c.seed_hash & 4u) != 0u) ? o01 : -o01) +
-            (((c.seed_hash & 8u) != 0u) ? o11 : -o11)
-        );
-        float back_err = e0 * 0.45 + (e1 + e2 + e3 + e4 + e5) * 0.11;
-        float combined = 0.40 * back_err + 0.60 * dfa;
-        float deriv = (sum > 0.0) ? max(1.0 - rawAct * rawAct, 0.25) : 0.08;
-        new_err = clamp(combined * deriv, -2.0, 2.0);
-    }
-
-    // 1-of-8 Variance EMA: ровно 1 сэмпл на устаканившийся паттерн (тик 14) -> октанты не голодают!
-    if ((pc.step_idx & 15u) == 14u) {
-        c.morph_x = 0.875 * c.morph_x + 0.125 * new_act;
-        c.morph_y = 0.875 * c.morph_y + 0.125 * abs(new_act - c.morph_x);
-    }
-    c.morph_z = abs(new_err);
     c.act = new_act;
-    c.pred_err = new_err;
-    c.trace = 0.875 * c.trace + 0.125 * abs(new_act);
-
     PoolOut[idx] = c;
 }

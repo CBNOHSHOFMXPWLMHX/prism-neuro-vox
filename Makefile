@@ -6,6 +6,8 @@ BUILD_DIR   := build
 TARGET      := $(BUILD_DIR)/prism-neuro-vox
 SPV_STEP    := $(BUILD_DIR)/neuro_step_lds.spv
 SPV_MORPHO  := $(BUILD_DIR)/neuro_morpho.spv
+SPV_RENDER  := $(BUILD_DIR)/neuro_render_lds.spv
+SPV_ENV     := $(BUILD_DIR)/agent_env.spv
 
 # Авто-выбор компилятора шейдеров (glslc или glslangValidator)
 GLSLC       := $(shell command -v glslc 2>/dev/null)
@@ -18,7 +20,7 @@ all: $(TARGET) shaders
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR) logs
 
-shaders: $(SPV_STEP) $(SPV_MORPHO)
+shaders: $(SPV_STEP) $(SPV_MORPHO) $(SPV_RENDER) $(SPV_ENV)
 
 $(BUILD_DIR)/%.spv: shaders/%.comp | $(BUILD_DIR)
 ifneq ($(GLSLC),)

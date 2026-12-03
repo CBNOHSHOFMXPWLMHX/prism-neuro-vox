@@ -12,42 +12,36 @@ struct NeuroMetaCluster {
 
 layout(std430, binding = 0) readonly buffer BufPool { NeuroMetaCluster Pool[]; };
 layout(std430, binding = 1) coherent buffer BufAgent {
-    float px, py, heading, speed;
-    float goal_x, goal_y, prev_dist, prev_min_sdf;
-    float prev_cos_goal, baseline_r, last_r, last_td;
-    float eps_steer, eps_thr, err_steer, err_thr;
-    float cur_sens[6];
-    float next_sens[6];
-    float next_px, next_py, next_heading, next_speed;
-    uint  goals_hit, collisions, steps_done, rng_state;
-    uint  traj_count, episode_step, eval_mode, pad0;
-    float reward_accum, dist_accum, min_sdf_accum, pad1;
+    float px, py, pz, yaw;
+    float pitch, speed, goal_x, goal_y;
+    float goal_z, prev_dist, prev_min_sdf, prev_cos_goal;
+    float prev_lC, baseline_r, last_r, last_td;
+    float err_yaw, err_pitch, err_thr, sim_time;
+    float cur_sens[12];
+    float next_sens[12];
+    float next_px, next_py, next_pz, next_yaw;
+    float next_pitch, next_speed, reward_accum, dist_accum;
+    float min_sdf_accum, z_span_accum, pad0, pad1;
+    uint  goals_hit, collisions, dyn_collisions, steps_done;
+    uint  rng_state, traj_count, episode_step, eval_mode;
 } ag;
 layout(std430, binding = 2) writeonly buffer BufTraj { vec4 Traj[]; };
 
 layout(push_constant) uniform Push {
-    uint  phase;
-    uint  phys_step;
-    float eps_scale;
-    uint  eval_mode;
-    float start_x;
-    float start_y;
-    float start_h;
-    uint  ep_id;
+    uint  phase, phys_step, eval_mode, ep_id;
+    float eps_scale, start_x, start_y, start_z;
+    float start_yaw, start_pitch, pad0, pad1;
 } pc;
 
-const vec3 PILLARS[6] = vec3[6](
-    vec3( 0.0,  0.0, 1.75),
-    vec3(-4.5, -3.5, 1.55),
-    vec3( 4.5,  3.5, 1.55),
-    vec3(-4.2,  4.2, 1.45),
-    vec3( 4.2, -4.2, 1.45),
-    vec3( 0.0, -6.2, 1.20)
-);
+const float DT_SIM = 0.08;
 
-const vec2 GOAL_SPOTS[8] = vec2[8](
-    vec2( 7.2,  7.2), vec2(-7.2, -7.2), vec2(-7.2,  7.2), vec2( 7.2, -7.2),
-    vec2( 0.0,  6.8), vec2( 7.6,  0.0), vec2(-7.6,  0.0), vec2( 3.2, -7.6)
+// 10 3D-маяков на разных этажах высоты Z ∈ [-3.8 .. +3.8]
+const vec3 GOAL_SPOTS_3D[10] = vec3[10](
+    vec3( 7.2,  7.2,  3.5), vec3(-7.2, -7.2, -3.5),
+    vec3(-7.2,  7.2, -3.2), vec3( 7.2, -7.2,  3.2),
+    vec3( 0.0,  7.4,  3.6), vec3( 0.0, -7.4, -3.6),
+    vec3( 7.5,  0.0, -3.0), vec3(-7.5,  0.0,  3.0),
+    vec3( 4.0, -3.8,  3.8), vec3(-4.0,  3.8, -3.8)
 );
 
 uint flatIdx(ivec3 p) {
@@ -65,121 +59,187 @@ float randSym(inout uint s) {
     return float(nextRng(s) & 0xFFFFu) * (2.0 / 65535.0) - 1.0;
 }
 
-float arenaSdf(vec2 p) {
-    float d = min(10.0 - abs(p.x), 10.0 - abs(p.y));
-    for (int i = 0; i < 6; ++i) {
-        d = min(d, length(p - PILLARS[i].xy) - PILLARS[i].z);
-    }
-    return d;
+float capsuleSdf(vec3 p, vec3 a, vec3 b, float r) {
+    vec3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
 }
 
-vec2 sdfGrad(vec2 p) {
+// 4 динамически движущихся 3D-астероида (орбиты + вертикальные волны)
+vec4 dynAsteroid(int idx, float t) {
+    if (idx == 0) return vec4(4.4 * cos(t * 0.65),          4.4 * sin(t * 0.65),          2.1 * sin(t * 1.15), 1.35);
+    if (idx == 1) return vec4(6.3 * cos(-t * 0.48 + 2.1),   6.3 * sin(-t * 0.48 + 2.1),   2.4 * cos(t * 0.85), 1.30);
+    if (idx == 2) return vec4(6.2 * sin(t * 0.55 + 0.7),    2.8 * cos(t * 0.42),         -2.5 * sin(t * 0.78), 1.25);
+    return               vec4(2.8 * cos(t * 0.44 + 1.3),    6.2 * sin(t * 0.52 + 1.9),    2.7 * cos(t * 0.95), 1.25);
+}
+
+float arenaSdf3D(vec3 p, float t, out float hitDyn) {
+    // 3D-бокс арены 20x20x12 (X,Y ∈ [-10,10], Z ∈ [-6,6])
+    float dStat = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 6.0 - abs(p.z));
+
+    // Центральный вертикальный шпиль + 2 диагональные колонны
+    dStat = min(dStat, length(p.xy) - 1.55);
+    dStat = min(dStat, length(p.xy - vec2(-5.0, -4.4)) - 1.40);
+    dStat = min(dStat, length(p.xy - vec2( 5.0,  4.4)) - 1.40);
+
+    // 2 горизонтальные воздушные 3D-балки на Z=0 -> перелёт СВЕРХУ или подныривание СНИЗУ!
+    dStat = min(dStat, capsuleSdf(p, vec3(-7.0,  4.4, 0.0), vec3( 1.2,  4.4, 0.0), 1.25));
+    dStat = min(dStat, capsuleSdf(p, vec3(-1.2, -4.4, 0.0), vec3( 7.0, -4.4, 0.0), 1.25));
+
+    // 4 движущихся 3D-астероида
+    float dDyn = 1e6;
+    for (int i = 0; i < 4; ++i) {
+        vec4 ast = dynAsteroid(i, t);
+        dDyn = min(dDyn, length(p - ast.xyz) - ast.w);
+    }
+
+    hitDyn = (dDyn < dStat) ? 1.0 : 0.0;
+    return min(dStat, dDyn);
+}
+
+vec3 sdfGrad3D(vec3 p, float t) {
     const float e = 0.05;
-    vec2 g = vec2(
-        arenaSdf(p + vec2(e, 0.0)) - arenaSdf(p - vec2(e, 0.0)),
-        arenaSdf(p + vec2(0.0, e)) - arenaSdf(p - vec2(0.0, e))
+    float dummy;
+    vec3 g = vec3(
+        arenaSdf3D(p + vec3(e, 0.0, 0.0), t, dummy) - arenaSdf3D(p - vec3(e, 0.0, 0.0), t, dummy),
+        arenaSdf3D(p + vec3(0.0, e, 0.0), t, dummy) - arenaSdf3D(p - vec3(0.0, e, 0.0), t, dummy),
+        arenaSdf3D(p + vec3(0.0, 0.0, e), t, dummy) - arenaSdf3D(p - vec3(0.0, 0.0, e), t, dummy)
     );
     float l = length(g);
-    return (l > 1e-5) ? (g / l) : vec2(1.0, 0.0);
+    return (l > 1e-5) ? (g / l) : vec3(0.0, 0.0, 1.0);
 }
 
-float castLidar(vec2 ro, float ang) {
-    vec2 rd = vec2(cos(ang), sin(ang));
-    float t = 0.45;
+void droneBasis(float yaw, float pitch, out vec3 fwd, out vec3 right, out vec3 up) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    fwd   = vec3(cp * cy, cp * sy, sp);
+    right = vec3(sy, -cy, 0.0);
+    up    = vec3(-sp * cy, -sp * sy, cp);
+}
+
+float castLidar3D(vec3 ro, vec3 rd, float t_sim) {
+    float t = 0.50;
+    float dummy;
     for (int i = 0; i < 16; ++i) {
-        float d = arenaSdf(ro + rd * t);
-        if (d < 0.06) break;
+        float d = arenaSdf3D(ro + rd * t, t_sim, dummy);
+        if (d < 0.07) break;
         t += d;
-        if (t >= 6.5) { t = 6.5; break; }
+        if (t >= 7.0) { t = 7.0; break; }
     }
-    return clamp((t / 6.5) * 2.0 - 1.0, -1.0, 1.0);
+    return clamp((t / 7.0) * 2.0 - 1.0, -1.0, 1.0);
 }
 
-void computeSensors(vec2 p, float h, vec2 g, out float s[6]) {
-    float lL = castLidar(p, h + 0.65);
-    float lC = castLidar(p, h);
-    float lR = castLidar(p, h - 0.65);
-    vec2 toG = g - p;
-    float rel = atan(toG.y, toG.x) - h;
+void computeSensors3D(vec3 p, float yaw, float pitch, vec3 g, float t_sim, float prevLC, out float s[12]) {
+    vec3 fwd, right, up;
+    droneBasis(yaw, pitch, fwd, right, up);
+
+    float lL = castLidar3D(p, normalize(fwd - right * 0.70), t_sim);
+    float lC = castLidar3D(p, fwd, t_sim);
+    float lR = castLidar3D(p, normalize(fwd + right * 0.70), t_sim);
+    float lU = castLidar3D(p, normalize(fwd + up * 0.70), t_sim);
+    float lD = castLidar3D(p, normalize(fwd - up * 0.70), t_sim);
+
+    vec3 toG = g - p;
+    float relYaw   = atan(toG.y, toG.x) - yaw;
+    float elevG    = atan(toG.z, max(length(toG.xy), 1e-4));
+    float relPitch = elevG - pitch;
 
     s[0] = lL;
     s[1] = lC;
     s[2] = lR;
-    s[3] = sin(rel);
-    s[4] = cos(rel);
-    s[5] = clamp(lL - lR, -1.0, 1.0);
+    s[3] = lU;
+    s[4] = lD;
+    s[5] = sin(relYaw);                        // +1 цель слева, -1 справа
+    s[6] = cos(relYaw);                        // +1 цель спереди, -1 сзади
+    s[7] = sin(relPitch);                      // +1 цель выше, -1 ниже!
+    s[8] = clamp((lC - prevLC) * 4.0, -1.0, 1.0); // Оптический поток: ловит летящий в лоб астероид!
+    s[9] = 0.0; s[10] = 0.0; s[11] = 0.0;
 }
 
-vec2 pickGoal(vec2 p, inout uint rng) {
-    uint start = nextRng(rng) & 7u;
-    for (uint k = 0u; k < 8u; ++k) {
-        vec2 cand = GOAL_SPOTS[(start + k) & 7u];
-        if (length(cand - p) > 6.5) return cand;
+vec3 pickGoal3D(vec3 p, inout uint rng) {
+    uint start = nextRng(rng) % 10u;
+    for (uint k = 0u; k < 10u; ++k) {
+        vec3 cand = GOAL_SPOTS_3D[(start + k) % 10u];
+        // Требуем заметную 3D-дистанцию и смену высоты, чтобы дрон работал тангажом
+        if (length(cand - p) > 7.5 && abs(cand.z - p.z) > 1.8) return cand;
     }
-    return GOAL_SPOTS[start];
+    return GOAL_SPOTS_3D[start];
 }
 
-// Чистая физическая награда R(s, a) с Apex-Braking (сброс тяги зажимает радиус поворота!)
-float evalStepReward(vec2 p, float h, vec2 g,
-                     float prevDist, float prevSdf, float prevCos, float prevLC,
-                     float steer, float thr) {
-    float nh = h + (0.28 - 0.06 * thr) * steer; // Торможение -> более резкий вираж!
-    float nv = 0.24 + 0.14 * thr;               // [0.10 .. 0.38]
-    vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
-    float nsdf = arenaSdf(np);
-    float crashed = (nsdf < 0.48) ? 1.0 : 0.0;
+// Чистая скалярная 3D-физика награды R(s, a) в момент t_next (0 учительских меток!)
+float evalStepReward3D(vec3 p, float yaw, float pitch, vec3 g, float t_next,
+                       float prevDist, float prevSdf, float prevCos, float prevLC,
+                       float cmdYaw, float cmdPitch, float cmdThr) {
+    float turnRate = 0.27 - 0.05 * cmdThr;
+    float nyaw   = yaw + turnRate * cmdYaw;
+    float npitch = clamp(pitch + 0.22 * cmdPitch, -0.95, 0.95);
+    float nv     = 0.25 + 0.13 * cmdThr; // [0.12 .. 0.38]
 
-    float ndist = length(g - np);
-    vec2  toG   = g - np;
-    float ncos  = cos(atan(toG.y, toG.x) - nh);
-    float newLC = castLidar(np, nh);
-    float hitGoal = (ndist < 1.35) ? 1.0 : 0.0;
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3 np = p + fwd * nv;
 
-    float loomUrg = smoothstep(0.30, -0.55, prevLC);
+    float hitDyn;
+    float nsdf = arenaSdf3D(np, t_next, hitDyn);
+    float crashed = (nsdf < 0.50) ? 1.0 : 0.0;
+
+    vec3 toG = g - np;
+    float ndist = length(toG);
+    float ncos  = (ndist > 1e-4) ? dot(fwd, toG / ndist) : 1.0;
+    float newLC = castLidar3D(np, fwd, t_next);
+    float hitGoal = (ndist < 1.55) ? 1.0 : 0.0;
+
+    float loomUrg = smoothstep(0.28, -0.55, prevLC);
     float sdfUrg  = smoothstep(1.75,  0.55, prevSdf);
     float painUrg = max(loomUrg, sdfUrg);
 
     float progress   = clamp((prevDist - ndist) / 0.38, -1.0, 1.0);
-    float alignDelta = clamp((ncos - prevCos) * 4.0, -1.0, 1.0);
+    float alignDelta = clamp((ncos - prevCos) * 4.5, -1.0, 1.0);
     float clearDelta = clamp((nsdf - prevSdf) * 3.0, -1.0, 1.0);
     float loomRelief = clamp((newLC - prevLC) * 2.5, -1.0, 1.0);
 
-    // Мягкая аура близости + торможение на апексе: убивает чирканье бортом о колонны!
-    float proxPen    = smoothstep(1.15, 0.48, nsdf);
-    float brakeBonus = -painUrg * 0.42 * max(thr, 0.0);
+    float proxPen    = smoothstep(1.10, 0.50, nsdf);
+    float brakeBonus = -painUrg * 0.18 * max(cmdThr, 0.0);
 
-    return (1.0 - 0.72 * painUrg) * (1.85 * progress + 1.65 * alignDelta)
+    return (1.0 - 0.72 * painUrg) * (1.90 * progress + 1.85 * alignDelta)
          + (0.15 + 0.85 * painUrg) * (1.75 * clearDelta + 1.95 * loomRelief)
          + brakeBonus
-         - 0.70 * proxPen
-         + 5.50 * hitGoal
+         - 0.45 * proxPen
+         + 6.00 * hitGoal
          - 2.80 * crashed
-         - 0.12 * steer * steer;
+         - 0.08 * (cmdYaw * cmdYaw + cmdPitch * cmdPitch);
 }
 
 void main() {
     uint rng = ag.rng_state;
 
-    // --- PHASE 0: СБРОС ЭПИЗОДА ---
+    // --- PHASE 0: СБРОС 3D-ЭПИЗОДА ---
     if (pc.phase == 0u) {
-        vec2 p = vec2(pc.start_x, pc.start_y);
-        float h = pc.start_h;
-        vec2 g = pickGoal(p, rng);
+        vec3 p = vec3(pc.start_x, pc.start_y, pc.start_z);
+        float yaw = pc.start_yaw, pitch = pc.start_pitch;
+        float t0 = float(pc.ep_id) * 1.57;
+        vec3 g = pickGoal3D(p, rng);
 
-        ag.px = p.x; ag.py = p.y; ag.heading = h; ag.speed = 0.24;
-        ag.goal_x = g.x; ag.goal_y = g.y;
+        vec3 fwd, right, up;
+        droneBasis(yaw, pitch, fwd, right, up);
+        float dummy;
+
+        ag.px = p.x; ag.py = p.y; ag.pz = p.z;
+        ag.yaw = yaw; ag.pitch = pitch; ag.speed = 0.25;
+        ag.goal_x = g.x; ag.goal_y = g.y; ag.goal_z = g.z;
+        ag.sim_time = t0;
         ag.prev_dist = length(g - p);
-        ag.prev_min_sdf = arenaSdf(p);
-        vec2 toG = g - p;
-        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - h);
-        ag.err_steer = 0.0; ag.err_thr = 0.0;
-        ag.eps_steer = 0.0; ag.eps_thr = 0.0;
+        ag.prev_min_sdf = arenaSdf3D(p, t0, dummy);
+        ag.prev_cos_goal = dot(fwd, normalize(g - p));
+        ag.err_yaw = 0.0; ag.err_pitch = 0.0; ag.err_thr = 0.0;
         ag.episode_step = 0u;
         ag.eval_mode = pc.eval_mode;
 
-        float s[6];
-        computeSensors(p, h, g, s);
-        for (int i = 0; i < 6; ++i) {
+        float initLC = castLidar3D(p, fwd, t0);
+        ag.prev_lC = initLC;
+        float s[12];
+        computeSensors3D(p, yaw, pitch, g, t0, initLC, s);
+        for (int i = 0; i < 12; ++i) {
             ag.cur_sens[i] = s[i];
             ag.next_sens[i] = s[i];
         }
@@ -187,93 +247,112 @@ void main() {
         return;
     }
 
-    // --- PHASE 1: ФИЗИКА + CEREBELLAR CAUSAL ADVANTAGE ---
+    // --- PHASE 1: 3D-ФИЗИКА + 3-ОСЕВОЙ CEREBELLAR CAUSAL ADVANTAGE ---
     if (pc.phase == 1u) {
-        vec2  p = vec2(ag.px, ag.py);
-        vec2  g_orig = vec2(ag.goal_x, ag.goal_y);
-        vec2  g = g_orig;
-        float h = ag.heading;
+        vec3  p = vec3(ag.px, ag.py, ag.pz);
+        vec3  g_orig = vec3(ag.goal_x, ag.goal_y, ag.goal_z);
+        vec3  g = g_orig;
+        float yaw = ag.yaw, pitch = ag.pitch;
         float prevLC = ag.cur_sens[1];
+        float t_next = ag.sim_time + DT_SIM;
 
-        float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
+        // 3x2 Моторная кора на X=9: y=6 -> Yaw, y=7 -> Pitch, y=8 -> Throttle
+        float yawRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 6, 7))].act + Pool[flatIdx(ivec3(9, 6, 8))].act);
+        float pitchRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
         float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
 
-        float dS = 0.0, dT = 0.0;
+        float dY = 0.0, dP = 0.0, dT = 0.0;
         if (pc.eval_mode == 0u) {
-            float uS = randSym(rng);
-            float uT = randSym(rng);
-            dS = ((uS >= 0.0) ? (0.35 + 0.65 * uS) : (-0.35 + 0.65 * uS)) * pc.eps_scale;
+            float uY = randSym(rng), uP = randSym(rng), uT = randSym(rng);
+            dY = ((uY >= 0.0) ? (0.35 + 0.65 * uY) : (-0.35 + 0.65 * uY)) * pc.eps_scale;
+            dP = ((uP >= 0.0) ? (0.35 + 0.65 * uP) : (-0.35 + 0.65 * uP)) * pc.eps_scale;
             dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * pc.eps_scale;
-            if (steerRaw + dS >  1.0 || steerRaw + dS < -1.0) dS = -dS;
+            if (yawRaw   + dY >  1.0 || yawRaw   + dY < -1.0) dY = -dY;
+            if (pitchRaw + dP >  1.0 || pitchRaw + dP < -1.0) dP = -dP;
             if (thrRaw   + dT >  1.0 || thrRaw   + dT < -1.0) dT = -dT;
         }
 
-        float steer = clamp(steerRaw + dS, -1.0, 1.0);
-        float thr   = clamp(thrRaw   + dT, -1.0, 1.0);
-        float actual_dS = steer - steerRaw;
-        float actual_dT = thr   - thrRaw;
+        float cmdYaw   = clamp(yawRaw   + dY, -1.0, 1.0);
+        float cmdPitch = clamp(pitchRaw + dP, -1.0, 1.0);
+        float cmdThr   = clamp(thrRaw   + dT, -1.0, 1.0);
+        float actual_dY = cmdYaw   - yawRaw;
+        float actual_dP = cmdPitch - pitchRaw;
+        float actual_dT = cmdThr   - thrRaw;
 
-        // 1. Реальный шаг в SDF-арене (бит-в-бит та же кинематика, что и в evalStepReward!)
-        float nh = h + (0.28 - 0.06 * thr) * steer;
-        float nv = 0.24 + 0.14 * thr;
-        vec2  np = p + vec2(cos(nh), sin(nh)) * nv;
-        float nsdf = arenaSdf(np);
+        // 1. Реальный 3D-шаг сквозь движущиеся астероиды
+        float turnRate = 0.27 - 0.05 * cmdThr;
+        float nyaw   = yaw + turnRate * cmdYaw;
+        float npitch = clamp(pitch + 0.22 * cmdPitch, -0.95, 0.95);
+        float nv     = 0.25 + 0.13 * cmdThr;
 
-        float r_real = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer, thr);
+        vec3 fwd, right, up;
+        droneBasis(nyaw, npitch, fwd, right, up);
+        vec3 np = p + fwd * nv;
+
+        float hitDyn;
+        float nsdf = arenaSdf3D(np, t_next, hitDyn);
+        float r_real = evalStepReward3D(p, yaw, pitch, g_orig, t_next,
+                                        ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC,
+                                        cmdYaw, cmdPitch, cmdThr);
 
         float eventCode = 0.0;
-        if (nsdf < 0.48) {
+        if (nsdf < 0.50) {
             eventCode = -1.0;
             ag.collisions++;
-            vec2 grad = sdfGrad(np);
-            np += grad * (0.68 - nsdf);
-            np = clamp(np, vec2(-9.3), vec2(9.3));
-            nh += ((randSym(rng) >= 0.0) ? 0.55 : -0.55);
-            nsdf = arenaSdf(np);
+            if (hitDyn > 0.5) ag.dyn_collisions++;
+            vec3 grad = sdfGrad3D(np, t_next);
+            np += grad * (0.72 - nsdf);
+            np = clamp(np, vec3(-9.2, -9.2, -5.2), vec3(9.2, 9.2, 5.2));
+            nyaw   += ((randSym(rng) >= 0.0) ? 0.50 : -0.50);
+            npitch  = clamp(npitch * 0.5, -0.8, 0.8);
+            float dummy;
+            nsdf = arenaSdf3D(np, t_next, dummy);
         }
 
         float ndist = length(g - np);
-        if (ndist < 1.35) {
+        if (ndist < 1.55) {
             eventCode = 1.0;
             ag.goals_hit++;
-            g = pickGoal(np, rng);
-            ag.goal_x = g.x;
-            ag.goal_y = g.y;
+            g = pickGoal3D(np, rng);
+            ag.goal_x = g.x; ag.goal_y = g.y; ag.goal_z = g.z;
         }
 
-        // 2. Мозжечковый причинный Advantage (0% state-value confounding!)
-        float errS = 0.0, errT = 0.0;
+        // 2. 3-осевой причинный мозжечковый Advantage (0% шума состояния!)
+        float errY = 0.0, errP = 0.0, errT = 0.0;
         if (pc.eval_mode == 0u && eventCode <= 0.5) {
-            float r_base = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thrRaw);
-            float r_s    = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steer,    thrRaw);
-            float r_t    = evalStepReward(p, h, g_orig, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, steerRaw, thr);
-            float gS = (abs(actual_dS) > 0.03) ? ((r_s - r_base) / actual_dS) : 0.0;
+            float r_base = evalStepReward3D(p, yaw, pitch, g_orig, t_next, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, yawRaw,   pitchRaw, thrRaw);
+            float r_y    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, cmdYaw,   pitchRaw, thrRaw);
+            float r_p    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, yawRaw,   cmdPitch, thrRaw);
+            float r_t    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, ag.prev_dist, ag.prev_min_sdf, ag.prev_cos_goal, prevLC, yawRaw,   pitchRaw, cmdThr);
+
+            float gY = (abs(actual_dY) > 0.03) ? ((r_y - r_base) / actual_dY) : 0.0;
+            float gP = (abs(actual_dP) > 0.03) ? ((r_p - r_base) / actual_dP) : 0.0;
             float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
-            errS = clamp(gS * 0.85, -1.8, 1.8);
-            errT = clamp(gT * 1.25, -1.8, 1.8);
+            errY = clamp(gY * 0.90, -1.8, 1.8);
+            errP = clamp(gP * 0.95, -1.8, 1.8);
+            errT = clamp(gT * 1.15, -1.8, 1.8);
         }
 
-        ag.err_steer = errS;
+        ag.err_yaw   = errY;
+        ag.err_pitch = errP;
         ag.err_thr   = errT;
-        ag.eps_steer = actual_dS;
-        ag.eps_thr   = actual_dT;
         ag.last_r    = r_real;
-        ag.last_td   = clamp(0.5 * (abs(errS) + abs(errT)), 0.0, 2.0);
+        ag.last_td   = clamp((abs(errY) + abs(errP) + abs(errT)) / 3.0, 0.0, 2.0);
         ag.reward_accum  += r_real;
         ag.dist_accum    += ndist;
         ag.min_sdf_accum += nsdf;
 
-        ag.next_px = np.x;
-        ag.next_py = np.y;
-        ag.next_heading = nh;
-        ag.next_speed = nv;
+        ag.next_px = np.x; ag.next_py = np.y; ag.next_pz = np.z;
+        ag.next_yaw = nyaw; ag.next_pitch = npitch; ag.next_speed = nv;
 
-        float ns[6];
-        computeSensors(np, nh, g, ns);
-        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
+        float ns[12];
+        computeSensors3D(np, nyaw, npitch, g, t_next, prevLC, ns);
+        for (int i = 0; i < 12; ++i) ag.next_sens[i] = ns[i];
 
         if (pc.eval_mode != 0u && ag.traj_count < 1024u) {
-            Traj[ag.traj_count] = vec4(np.x, np.y, float(pc.ep_id), eventCode);
+            // Битовая упаковка: [1:0]=ep_id, [5:4]=event (0=fly, 16=goal, 32=static_col, 48=dyn_asteroid_col)
+            uint evBits = (eventCode > 0.5) ? 16u : ((eventCode < -0.5) ? ((hitDyn > 0.5) ? 48u : 32u) : 0u);
+            Traj[ag.traj_count] = vec4(np.x, np.y, np.z, float((pc.ep_id & 3u) | evBits));
             ag.traj_count++;
         }
 
@@ -281,19 +360,24 @@ void main() {
         return;
     }
 
-    // --- PHASE 2: КОММИТ S_{t+1} ---
+    // --- PHASE 2: КОММИТ S_{t+1} И СДВИГ ВРЕМЕНИ ДИНАМИЧЕСКИХ АСТЕРОИДОВ ---
     if (pc.phase == 2u) {
-        ag.px = ag.next_px;
-        ag.py = ag.next_py;
-        ag.heading = ag.next_heading;
-        ag.speed = ag.next_speed;
-        vec2 p = vec2(ag.px, ag.py);
-        vec2 g = vec2(ag.goal_x, ag.goal_y);
-        ag.prev_dist = length(g - p);
-        ag.prev_min_sdf = arenaSdf(p);
-        vec2 toG = g - p;
-        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - ag.heading);
-        for (int i = 0; i < 6; ++i) ag.cur_sens[i] = ag.next_sens[i];
+        ag.px = ag.next_px; ag.py = ag.next_py; ag.pz = ag.next_pz;
+        ag.yaw = ag.next_yaw; ag.pitch = ag.next_pitch; ag.speed = ag.next_speed;
+        ag.sim_time += DT_SIM;
+        ag.prev_lC = ag.cur_sens[1];
+
+        vec3 p = vec3(ag.px, ag.py, ag.pz);
+        vec3 g = vec3(ag.goal_x, ag.goal_y, ag.goal_z);
+        vec3 fwd, right, up;
+        droneBasis(ag.yaw, ag.pitch, fwd, right, up);
+        float dummy;
+
+        ag.prev_dist     = length(g - p);
+        ag.prev_min_sdf  = arenaSdf3D(p, ag.sim_time, dummy);
+        ag.prev_cos_goal = (ag.prev_dist > 1e-4) ? dot(fwd, (g - p) / ag.prev_dist) : 1.0;
+
+        for (int i = 0; i < 12; ++i) ag.cur_sens[i] = ag.next_sens[i];
         ag.steps_done++;
         ag.episode_step++;
     }

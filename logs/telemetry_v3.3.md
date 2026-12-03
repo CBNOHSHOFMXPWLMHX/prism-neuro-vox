@@ -124,3 +124,38 @@
 - `logs/pictures/v33_cinema_s101_1_trained_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
 - `logs/pictures/v33_cinema_s101_split_f085.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
 - `logs/pictures/v33_cinema_s101_split_f170.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+
+## 6. Seed `303` Cinema Run (`logs/run_v33_cinema_s303.txt`, `2026-12-03 19:57 +03:00`)
+- **Command (`test/commands.md`):**
+  `RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 ./build/prism-neuro-vox --steps 10240 --max 320 --seed 303 --quiet-csv --verify --render-prefix logs/pictures/v33_cinema_s303 --video-frames 256 --video-mp4 logs/pictures/prism_v33_live_split_s303_1080p.mp4 | tee logs/run_v33_cinema_s303.txt`
+- **Thermal & Memory (`seed=303`):**
+  - Pre-Run: RAM `total=3338`, `used=1953`, `free=350`, `available=1384` MB; dGPU `54.0°C` (`54000` m°C)
+  - Post-Run: RAM `total=3338`, `used=1870`, `free=659`, `available=1467` MB; dGPU `amdgpu-pci-0100` `+54.0°C` (`sclk: 300 MHz`, `mclk: 300 MHz`, `vddgfx: 1.10 V`); iGPU `amdgpu-pci-0008` `+69.0°C`; CPU `k10temp-pci-00c3` `+67.6°C`; `fam15h_power-pci-00c4` `26.88 W`
+```text
+[PRISM-NEURO-VOX v3.3 360-RADAR + LIVE SPLIT] GPU: AMD Radeon R7 M360 (RADV ICELAND) (type=2, tsPeriod=37.04 ns) | seed=303 | steps=10240+0 | max=320
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=177 (DynAst=4) | AvgReward=-1.841 | AvgClr=1.14
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=32(S:28,D: 4) | Path3D= 72.3 | ZSpan= 0.4 | Vol3D=   104 | Slalom= 4 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=68(S:68,D: 0) | Path3D= 73.9 | ZSpan= 0.0 | Vol3D=     0 | Slalom=11 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=43(S:43,D: 0) | Path3D= 73.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=34(S:34,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=2 | Cols=47 (DynAst=10) | AvgReward=-0.290 | AvgClr=1.43
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols= 9(S: 9,D: 0) | Path3D= 85.9 | ZSpan= 8.0 | Vol3D=  1678 | Slalom=33 | -> 3D_NAVIGATOR
+  ep1: Goals= 0 | Cols= 5(S: 3,D: 2) | Path3D= 90.3 | ZSpan= 3.1 | Vol3D=   561 | Slalom=34 | -> 3D_DRIFTER
+  ep2: Goals= 1 | Cols= 7(S: 0,D: 7) | Path3D= 88.8 | ZSpan= 6.9 | Vol3D=  1424 | Slalom=19 | -> 3D_NAVIGATOR
+  ep3: Goals= 0 | Cols=26(S:25,D: 1) | Path3D= 83.2 | ZSpan= 2.4 | Vol3D=   482 | Slalom=27 | -> WALL_GRINDER
+[TOPOLOGY STAGE1] Layers X4..X9: [12 | 51, 59, 79, 79 | 6] | Axons(to_in=206, internal=297) | RelayBias(0:70, +:26, mid:63, deep:109)
+[VERIFY STAGE1] Active=286 (stats=286) | LongAxons=503 | NaN/Inf=0 | 100% PASS
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v33_cinema_s303_1_trained_brain.png | GPU=11.12 ms | Active=286
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v33_cinema_s303_1_trained_flight3d.png (1920x1080, 1024 pts)
+[KEYFRAME SPLIT 1080P] SAVED -> logs/pictures/v33_cinema_s303_split_f085.png (ep2, G=1, C=0, Dyn=0)
+[KEYFRAME SPLIT 1080P] SAVED -> logs/pictures/v33_cinema_s303_split_f170.png (ep2, G=1, C=4, Dyn=4)
+[VIDEO SPLIT 1080P] SAVED -> logs/pictures/prism_v33_live_split_s303_1080p.mp4 | ep2 (256 frames, G=1, C=4, Dyn=4) | RenderGPU=5521.1 ms (21.57 ms/frame, 46.4 FPS)
+[V33 SUMMARY] seed=303 | Base(G=0,C=177,Dyn=4) -> Trained3D(G=2,C=47,Dyn=10,R=-0.290,Clr=1.43) | Active=286 | GPU=5029.5 ms (0.491 ms/pstep)
+```
+- `logs/pictures/prism_v33_live_split_s303_1080p.mp4`: `1920 x 1080`, 256 frames, `8,9M`
+- `logs/pictures/v33_cinema_s303_1_trained_brain.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v33_cinema_s303_1_trained_flight3d.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v33_cinema_s303_split_f085.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`
+- `logs/pictures/v33_cinema_s303_split_f170.png`: `1920 x 1080`, 8-bit/color RGB, `6,0M`

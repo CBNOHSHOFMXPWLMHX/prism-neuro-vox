@@ -1,0 +1,265 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+layout(std430, binding = 0) readonly buffer BufPool { NeuroMetaCluster Pool[]; };
+layout(std430, binding = 1) coherent buffer BufAgent {
+    float px, py, heading, speed;
+    float goal_x, goal_y, prev_dist, prev_min_sdf;
+    float prev_cos_goal, baseline_r, last_r, last_td;
+    float eps_steer, eps_thr, err_steer, err_thr;
+    float cur_sens[6];
+    float next_sens[6];
+    float next_px, next_py, next_heading, next_speed;
+    uint  goals_hit, collisions, steps_done, rng_state;
+    uint  traj_count, episode_step, eval_mode, pad0;
+    float reward_accum, dist_accum, min_sdf_accum, pad1;
+} ag;
+layout(std430, binding = 2) writeonly buffer BufTraj { vec4 Traj[]; };
+
+layout(push_constant) uniform Push {
+    uint  phase;
+    uint  phys_step;
+    float eps_scale;
+    uint  eval_mode;
+    float start_x;
+    float start_y;
+    float start_h;
+    uint  ep_id;
+} pc;
+
+const vec3 PILLARS[6] = vec3[6](
+    vec3( 0.0,  0.0, 1.75), // Большой центральный столб (ломает линейную навигацию!)
+    vec3(-4.5, -3.5, 1.55),
+    vec3( 4.5,  3.5, 1.55),
+    vec3(-4.2,  4.2, 1.45),
+    vec3( 4.2, -4.2, 1.45),
+    vec3( 0.0, -6.2, 1.20)
+);
+
+const vec2 GOAL_SPOTS[8] = vec2[8](
+    vec2( 7.2,  7.2), vec2(-7.2, -7.2), vec2(-7.2,  7.2), vec2( 7.2, -7.2),
+    vec2( 0.0,  6.8), vec2( 7.6,  0.0), vec2(-7.6,  0.0), vec2( 3.2, -7.6)
+);
+
+uint flatIdx(ivec3 p) {
+    return uint(p.x) + (uint(p.y) << 4u) + (uint(p.z) << 8u);
+}
+
+uint nextRng(inout uint s) {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
+}
+
+float randSym(inout uint s) {
+    // [-1.0, +1.0]
+    return float(nextRng(s) & 0xFFFFu) * (2.0 / 65535.0) - 1.0;
+}
+
+float arenaSdf(vec2 p) {
+    float d = min(10.0 - abs(p.x), 10.0 - abs(p.y));
+    for (int i = 0; i < 6; ++i) {
+        d = min(d, length(p - PILLARS[i].xy) - PILLARS[i].z);
+    }
+    return d;
+}
+
+vec2 sdfGrad(vec2 p) {
+    const float e = 0.05;
+    vec2 g = vec2(
+        arenaSdf(p + vec2(e, 0.0)) - arenaSdf(p - vec2(e, 0.0)),
+        arenaSdf(p + vec2(0.0, e)) - arenaSdf(p - vec2(0.0, e))
+    );
+    float l = length(g);
+    return (l > 1e-5) ? (g / l) : vec2(1.0, 0.0);
+}
+
+// 16-шаговый Sphere-Tracing луч лидара (дальность 6.5 юнитов -> [-1 близко .. +1 чисто])
+float castLidar(vec2 ro, float ang) {
+    vec2 rd = vec2(cos(ang), sin(ang));
+    float t = 0.45;
+    for (int i = 0; i < 16; ++i) {
+        float d = arenaSdf(ro + rd * t);
+        if (d < 0.06) break;
+        t += d;
+        if (t >= 6.5) { t = 6.5; break; }
+    }
+    return clamp((t / 6.5) * 2.0 - 1.0, -1.0, 1.0);
+}
+
+void computeSensors(vec2 p, float h, vec2 g, out float s[6]) {
+    float lL = castLidar(p, h + 0.65); // Левый луч (+37°)
+    float lC = castLidar(p, h);        // Центральный луч (0°)
+    float lR = castLidar(p, h - 0.65); // Правый луч (-37°)
+    vec2 toG = g - p;
+    float angG = atan(toG.y, toG.x);
+    float rel = angG - h;
+
+    s[0] = lL;
+    s[1] = lC;
+    s[2] = lR;
+    s[3] = sin(rel);                       // +1 цель слева, -1 цель справа
+    s[4] = cos(rel);                       // +1 цель прямо, -1 сзади
+    s[5] = clamp(lL - lR, -1.0, 1.0);      // Градиент свободного пространства
+}
+
+vec2 pickGoal(vec2 p, inout uint rng) {
+    uint start = nextRng(rng) & 7u;
+    for (uint k = 0u; k < 8u; ++k) {
+        vec2 cand = GOAL_SPOTS[(start + k) & 7u];
+        if (length(cand - p) > 6.5) return cand;
+    }
+    return GOAL_SPOTS[start];
+}
+
+void main() {
+    uint rng = ag.rng_state;
+
+    // --- PHASE 0: СБРОС ЭПИЗОДА ---
+    if (pc.phase == 0u) {
+        vec2 p = vec2(pc.start_x, pc.start_y);
+        float h = pc.start_h;
+        vec2 g = pickGoal(p, rng);
+
+        ag.px = p.x; ag.py = p.y; ag.heading = h; ag.speed = 0.22;
+        ag.goal_x = g.x; ag.goal_y = g.y;
+        ag.prev_dist = length(g - p);
+        ag.prev_min_sdf = arenaSdf(p);
+        vec2 toG = g - p;
+        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - h);
+        ag.err_steer = 0.0; ag.err_thr = 0.0;
+        ag.eps_steer = 0.0; ag.eps_thr = 0.0;
+        ag.episode_step = 0u;
+        ag.eval_mode = pc.eval_mode;
+
+        float s[6];
+        computeSensors(p, h, g, s);
+        for (int i = 0; i < 6; ++i) {
+            ag.cur_sens[i] = s[i];
+            ag.next_sens[i] = s[i];
+        }
+        ag.rng_state = rng;
+        return;
+    }
+
+    // --- PHASE 1: ЧТЕНИЕ МОТОРНОЙ КОРЫ X=9 + SDF ФИЗИКА + ЧИСТЫЙ ДОФАМИН ---
+    if (pc.phase == 1u) {
+        // y=7 пара -> Руль (steer), y=8 пара -> Тяга (thr)
+        float steerRaw = 0.5 * (Pool[flatIdx(ivec3(9, 7, 7))].act + Pool[flatIdx(ivec3(9, 7, 8))].act);
+        float thrRaw   = 0.5 * (Pool[flatIdx(ivec3(9, 8, 7))].act + Pool[flatIdx(ivec3(9, 8, 8))].act);
+
+        float epsS = (pc.eval_mode == 0u) ? (randSym(rng) * pc.eps_scale) : 0.0;
+        float epsT = (pc.eval_mode == 0u) ? (randSym(rng) * pc.eps_scale) : 0.0;
+
+        float steer = clamp(steerRaw + epsS, -1.0, 1.0);
+        float thr   = clamp(thrRaw   + epsT, -1.0, 1.0);
+
+        float nh = ag.heading + 0.28 * steer;
+        float nv = 0.23 + 0.14 * thr; // [0.09 .. 0.37] юнитов/шаг
+        vec2  np = vec2(ag.px, ag.py) + vec2(cos(nh), sin(nh)) * nv;
+        float nsdf = arenaSdf(np);
+
+        float crashed = 0.0;
+        float eventCode = 0.0;
+        if (nsdf < 0.45) {
+            crashed = 1.0;
+            eventCode = -1.0;
+            ag.collisions++;
+            // Мягкий отскок по нормали SDF, чтобы агент не застревал внутри стены
+            vec2 grad = sdfGrad(np);
+            np += grad * (0.65 - nsdf);
+            np = clamp(np, vec2(-9.3), vec2(9.3));
+            nh += ((randSym(rng) >= 0.0) ? 0.55 : -0.55);
+            nsdf = arenaSdf(np);
+        }
+
+        vec2 g = vec2(ag.goal_x, ag.goal_y);
+        float ndist = length(g - np);
+        vec2 toG = g - np;
+        float ncos = cos(atan(toG.y, toG.x) - nh);
+
+        float hitGoal = 0.0;
+        if (ndist < 1.30) {
+            hitGoal = 1.0;
+            eventCode = 1.0;
+            ag.goals_hit++;
+            g = pickGoal(np, rng);
+            ag.goal_x = g.x;
+            ag.goal_y = g.y;
+        }
+
+        // ЧИСТЫЙ ФИЗИЧЕСКИЙ ДОФАМИН (0 учительских меток: только прогресс, выравнивание и ноцицепция!)
+        float progress   = clamp((ag.prev_dist - ndist) / 0.37, -1.0, 1.0);
+        float alignDelta = clamp((ncos - ag.prev_cos_goal) * 3.5, -1.0, 1.0);
+        float clearDelta = clamp((nsdf - ag.prev_min_sdf) * 2.5, -1.0, 1.0);
+        float painUrg    = smoothstep(2.1, 0.65, ag.prev_min_sdf);
+
+        float r = (1.0 - 0.65 * painUrg) * (1.35 * progress + 1.15 * alignDelta)
+                + (0.35 + 2.15 * painUrg) * clearDelta
+                + 3.5 * hitGoal
+                - 2.4 * crashed;
+
+        float td = clamp(r - ag.baseline_r, -1.8, 1.8);
+        if (pc.eval_mode == 0u) {
+            ag.baseline_r = 0.90 * ag.baseline_r + 0.10 * clamp(r, -1.2, 1.2);
+        }
+
+        // Three-Factor Exploratory Credit Assignment: td * eps
+        float invEps = (pc.eps_scale > 0.05) ? (1.0 / (pc.eps_scale * pc.eps_scale)) : 0.0;
+        ag.err_steer = (pc.eval_mode == 0u) ? clamp(td * epsS * invEps * 0.65, -1.8, 1.8) : 0.0;
+        ag.err_thr   = (pc.eval_mode == 0u) ? clamp(td * epsT * invEps * 0.50, -1.8, 1.8) : 0.0;
+
+        ag.eps_steer = epsS;
+        ag.eps_thr   = epsT;
+        ag.last_r    = r;
+        ag.last_td   = td;
+        ag.reward_accum  += r;
+        ag.dist_accum    += ndist;
+        ag.min_sdf_accum += nsdf;
+
+        ag.next_px = np.x;
+        ag.next_py = np.y;
+        ag.next_heading = nh;
+        ag.next_speed = nv;
+
+        float ns[6];
+        computeSensors(np, nh, g, ns);
+        for (int i = 0; i < 6; ++i) ag.next_sens[i] = ns[i];
+
+        // Запись траектории в VRAM во время Frozen Eval для 1080p карты арены
+        if (pc.eval_mode != 0u && ag.traj_count < 1024u) {
+            Traj[ag.traj_count] = vec4(np.x, np.y, float(pc.ep_id), eventCode);
+            ag.traj_count++;
+        }
+
+        ag.rng_state = rng;
+        return;
+    }
+
+    // --- PHASE 2: КОММИТ S_{t+1} ---
+    if (pc.phase == 2u) {
+        ag.px = ag.next_px;
+        ag.py = ag.next_py;
+        ag.heading = ag.next_heading;
+        ag.speed = ag.next_speed;
+        vec2 p = vec2(ag.px, ag.py);
+        vec2 g = vec2(ag.goal_x, ag.goal_y);
+        ag.prev_dist = length(g - p);
+        ag.prev_min_sdf = arenaSdf(p);
+        vec2 toG = g - p;
+        ag.prev_cos_goal = cos(atan(toG.y, toG.x) - ag.heading);
+        for (int i = 0; i < 6; ++i) ag.cur_sens[i] = ag.next_sens[i];
+        ag.steps_done++;
+        ag.episode_step++;
+    }
+}

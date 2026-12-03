@@ -1,0 +1,24 @@
+[TOPOLOGY STAGE1] Layers X4..X9: [4 | 38, 47, 40, 25 | 2] | Axons(to_in=151, internal=112)
+[VERIFY STAGE1] Active=156 (stats=156) | LongAxons=263 | NaN/Inf=0 | 100% PASS
+[LESION] Mode=DIFFUSE | Ablated=53/150 relays (35.3%) -> Centroid O(0) | Crater X5..X8=[15,15,14,9] | ActiveNow=103
+[POST_LESION_XOR] Task=XOR | Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[POST_LESION_XOR SUMMARY] Accuracy=4/4 | Frozen_MAE=0.4932
+[PROBE 2_RECOVER] FIRST 4/4 HIT at +256 steps (26.07 GPU ms) | Frozen_MAE=0.2096 | Active=206
+[TOPOLOGY STAGE2] Layers X4..X9: [4 | 38, 44, 41, 36 | 2] | Axons(to_in=145, internal=132) | CraterRefilled=44/53 (83.0%)
+[VERIFY STAGE2] Active=165 (stats=165) | LongAxons=277 | NaN/Inf=0 | 100% PASS
+[PROBE 3_XNOR] FIRST 4/4 HIT at +3072 steps (307.66 GPU ms) | Frozen_MAE=0.6702 | Active=162
+[TOPOLOGY STAGE3] Layers X4..X9: [4 | 37, 41, 35, 27 | 2] | Axons(to_in=141, internal=103)
+[VERIFY STAGE3] Active=146 (stats=146) | LongAxons=244 | NaN/Inf=0 | 100% PASS
+[V08 SUMMARY] seed=404 | S1_XOR=4/4(0.223) | PostLesion=4/4(0.493, -53) | S2_Rec=4/4(0.360, 4/4@+256 st/26.1 ms) | PreFlip_XNOR=0/4 | S3_XNOR=3/4(0.643, 4/4@+3072 st/307.7 ms)
+[TOPOLOGY STAGE1] Layers X4..X9: [4 | 38, 41, 36, 26 | 2] | Axons(to_in=143, internal=105)
+[VERIFY STAGE1] Active=147 (stats=147) | LongAxons=248 | NaN/Inf=0 | 100% PASS
+[LESION] Mode=DIFFUSE | Ablated=49/141 relays (34.8%) -> Centroid O(0) | Crater X5..X8=[13,11,17,8] | ActiveNow=98
+[POST_LESION_XOR] Task=XOR | Weights & topology 100% locked (Pass 1 only, 16 ticks/pattern):
+[POST_LESION_XOR SUMMARY] Accuracy=2/4 | Frozen_MAE=0.7508
+[PROBE 2_RECOVER] FIRST 4/4 HIT at +768 steps (77.80 GPU ms) | Frozen_MAE=0.2989 | Active=205
+[TOPOLOGY STAGE2] Layers X4..X9: [4 | 38, 46, 38, 33 | 2] | Axons(to_in=138, internal=128) | CraterRefilled=36/49 (73.5%)
+[VERIFY STAGE2] Active=161 (stats=161) | LongAxons=266 | NaN/Inf=0 | 100% PASS
+[PROBE 3_XNOR] FIRST 4/4 HIT at +1536 steps (154.99 GPU ms) | Frozen_MAE=0.5232 | Active=218
+[TOPOLOGY STAGE3] Layers X4..X9: [4 | 39, 44, 44, 29 | 2] | Axons(to_in=145, internal=136)
+[VERIFY STAGE3] Active=162 (stats=162) | LongAxons=281 | NaN/Inf=0 | 100% PASS
+[V08 SUMMARY] seed=1337 | S1_XOR=4/4(0.308) | PostLesion=2/4(0.751, -49) | S2_Rec=4/4(0.393, 4/4@+768 st/77.8 ms) | PreFlip_XNOR=0/4 | S3_XNOR=4/4(0.277, 4/4@+1536 st/155.0 ms)

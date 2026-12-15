@@ -1,0 +1,610 @@
+#version 450
+
+// Slim PRS7 Hybrid Dense 1D Learn (1 subgroup/agent, 4 KB LDS HotB, zero legacy branches, zero StepCache writes!)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+struct NeuroStats {
+    uint active_count, total_born, total_pruned, nan_count;
+    uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
+    uint eye_count, surprise_accum_q16, surprise_samples, eyes_born;
+};
+
+struct PrismDenseNeoCore {
+    uint w_local_packed;
+    uint dna_lo;
+    uint dna_hi;
+    uint meta_pack;
+    uint src_pack[4];
+};
+
+struct PrismDenseNeoDyn {
+    float morph_z;
+    float mem_echo;
+    uint  aux_z;
+    uint  aux_w;
+};
+
+struct PrismDenseMotorM2 {
+    uint m2_pack[6];
+    uint pad0;
+    uint pad1;
+};
+
+struct PrismDenseEye {
+    uint  local_id;
+    uint  voxel_idx;
+    uint  w_local_packed;
+    uint  seed_hash;
+    uint  eye_lat_lo;
+    uint  eye_lat_hi;
+    uint  eye_flags;
+    float trace;
+};
+
+struct PrismExecState {
+    float gaze_az;
+    float gaze_el;
+    float alpha_lock;
+    float fovea_gain;
+    float macro_u[6];
+    uint  macro_ttl;
+    uint  macro_sym;
+    uint  neuromod_s8x4;
+    uint  macro_commits;
+    uint  macro_aborts;
+    uint  ndp_births;
+};
+
+// Exact same Set 0 bindings (0 descriptor layout churn in C!)
+layout(std430, set = 0, binding = 0)  writeonly buffer BufHotA         { uint              HotA[];         };
+layout(std430, set = 0, binding = 1)  readonly  buffer BufHotB         { uint              HotB[];         };
+layout(std430, set = 0, binding = 2)  writeonly buffer BufCache        { uvec4             StepCache[];    };
+layout(std430, set = 0, binding = 3)            buffer BufPool         { NeuroMetaCluster  Pool[];         };
+layout(std430, set = 0, binding = 4)  coherent  buffer BufStats        { NeuroStats        Stats[];        };
+layout(std430, set = 0, binding = 5)  readonly  buffer BufRawStats {
+    float ema_mean[8];
+    float ema_var[8];
+    float coverage[8];
+    uint  born_per_ch[8];
+    uint  mitosis_splits;
+    uint  probe_samples;
+    uint  rpad0;
+    uint  rpad1;
+} RawSt;
+layout(std430, set = 0, binding = 6)            buffer BufDna          { uvec2             Dna[];          };
+layout(std430, set = 0, binding = 7)            buffer BufRtrl         { uvec2             Rtrl[];         };
+layout(std430, set = 0, binding = 8)            buffer BufPcStats      { vec4              PcStats[];      };
+layout(std430, set = 0, binding = 9)            buffer BufDenseEyes    { PrismDenseEye     DenseEyes[];    };
+layout(std430, set = 0, binding = 10) readonly  buffer BufActiveCounts { uint              ActiveCounts[]; };
+layout(std430, set = 0, binding = 11) readonly  buffer BufVoxToLocal   { uint              VoxToLocal[];   };
+layout(std430, set = 0, binding = 12)           buffer BufDenseCore    { PrismDenseNeoCore DenseCore[];    };
+layout(std430, set = 0, binding = 13)           buffer BufDenseDyn     { PrismDenseNeoDyn  DenseDyn[];     };
+layout(std430, set = 0, binding = 14)           buffer BufDenseM2      { PrismDenseMotorM2 DenseM2[];      };
+layout(std430, set = 0, binding = 15) readonly  buffer BufExec         { PrismExecState    Exec[];         };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform Push {
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, dream_mode, pad1;
+} pc;
+
+// 8.2 KB on-chip LDS: all pres[0..7] fetched in 1 cycle instead of 8 random VRAM reads!
+shared uint  s_hot_b[2048];
+shared vec4  s_nm_v;
+shared float s_fg;
+shared float s_rv[8];
+
+uint flatIdx(ivec3 p) { return uint(p.x) + (uint(p.y) << 5u) + (uint(p.z) << 10u); }
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float readSrcHotB(uint base, uint enc) {
+    if (enc == 0xFFFFu) return 0.0;
+    if ((enc & 0x8000u) == 0u) return unpackHalf2x16(s_hot_b[enc]).x;
+    return unpackHalf2x16(HotB[base + (enc & 0x7FFFu)]).x;
+}
+
+float readNbrErr(uint base, ivec3 gp, ivec3 d) {
+    ivec3 np = gp + d;
+    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(32)))) return 0.0;
+    return unpackHalf2x16(HotB[base + flatIdx(np)]).y;
+}
+
+int getShadow(NeuroMetaCluster c, int slot) {
+    uint word = (slot < 4) ? c.w_lat_lo : c.w_lat_hi;
+    return bitfieldExtract(int(word), (slot & 3) * 8, 8);
+}
+
+void setShadow(inout NeuroMetaCluster c, int slot, int val) {
+    uint u = uint(clamp(val, -120, 120) & 0xFF);
+    int sh = (slot & 3) * 8;
+    if (slot < 4) c.w_lat_lo = bitfieldInsert(c.w_lat_lo, u, sh, 8);
+    else          c.w_lat_hi = bitfieldInsert(c.w_lat_hi, u, sh, 8);
+}
+
+uint quantizeTernary(int sh, uint prevTq) {
+    if (prevTq == 1u) return (sh >= 4)  ? 1u : ((sh <= -10) ? 2u : 0u);
+    if (prevTq == 2u) return (sh <= -4) ? 2u : ((sh >= 10)  ? 1u : 0u);
+    return (sh >= 10) ? 1u : ((sh <= -10) ? 2u : 0u);
+}
+
+float ternaryAddFast(uint packed, int slot, float val) {
+    uint code    = bitfieldExtract(packed, slot * 2, 2);
+    uint mask    = (code != 0u) ? 0xFFFFFFFFu : 0u;
+    uint signXor = (code == 2u) ? 0x80000000u : 0u;
+    return uintBitsToFloat((floatBitsToUint(val) ^ signXor) & mask);
+}
+
+void main() {
+    uint aid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (aid >= 16u) return;
+
+    uint phase = Ctrl[aid].context_phase & 3u;
+    bool gest  = ((pc.pad1 >> 16u) & 1u) != 0u;
+    if (phase < 2u && !gest) return;
+
+    uint n_act = min(ActiveCounts[aid], 2048u);
+    if (n_act == 0u) return;
+
+    uint base   = aid * 32768u;
+    uint d_base = aid * 2048u;
+
+    // 0. Cache Exec neuromodulators + RawSt.ema_var ONCE in LDS (0 PCIe reads in loop!)
+    if (lid == 0u) {
+        s_nm_v = unpackSnorm4x8(Exec[aid].neuromod_s8x4);
+        s_fg   = clamp(Exec[aid].fovea_gain, 1.0, 1.6);
+    }
+    if (lid < 8u) s_rv[lid] = RawSt.ema_var[lid];
+
+    // 1. Pre-load HotB for all active neurons into 4 KB on-chip LDS!
+    for (uint i = lid; i < n_act; i += 64u) {
+        uint lv = DenseDyn[d_base + i].aux_z & 0x7FFFu;
+        s_hot_b[i] = HotB[base + lv];
+    }
+    barrier();
+
+    vec2  e01    = unpackHalf2x16(Ctrl[aid].pad0);
+    vec2  e2t    = unpackHalf2x16(Ctrl[aid].pad1);
+    uint  sflags = Ctrl[aid].slot_flags;
+    bool  is_ep0 = (sflags & 2u) != 0u;
+    bool  frozen = (aid < 2u) || ((sflags & 1u) != 0u);
+    float baseSlotLr = frozen ? 0.0 : ((aid < 8u) ? (pc.lr * 0.25) : (pc.lr * 0.65));
+
+    float pat    = clamp(0.5 + 0.5 * s_nm_v.w, 0.0, 1.0);
+    vec4  rtrl_w = mix(vec4(0.35, 0.30, 0.20, 0.15), vec4(0.10, 0.20, 0.32, 0.38), pat);
+    float mod_lr = clamp((1.0 + 0.25 * s_nm_v.x + 0.20 * s_nm_v.y) * s_fg, 0.55, 1.85);
+
+    uint local_syn_sum = 0u;
+
+    for (uint i = lid; i < n_act; i += 64u) {
+        uint di       = d_base + i;
+        uint dn_az    = DenseDyn[di].aux_z;
+        uint localIdx = dn_az & 0x7FFFu;
+        uint idx      = base + localIdx;
+
+        vec2 hot = unpackHalf2x16(s_hot_b[i]);
+        NeuroMetaCluster c = Pool[idx];
+        c.act = hot.x;
+
+        uint role = c.flags_role & 3u;
+        if (role == 0u) continue;
+
+        uint owner    = bitfieldExtract(c.w_local_packed, 26, 2);
+        bool isOwner4 = (owner == 3u) && ((c.flags_role & 128u) != 0u);
+
+        // --- SelfBornEyes (role == 2u) ---
+        if (role == 2u) {
+            bool isSelfEye = ((c.active_mask & (1u << 16u)) != 0u);
+            if (!isSelfEye || owner != 3u || isOwner4) {
+                HotA[idx] = packHalf2x16(vec2(c.act, c.pred_err));
+                continue;
+            }
+            c.trace = 0.90 * c.trace + 0.10 * abs(c.act);
+            if (baseSlotLr > 0.0) {
+                float mod = c.pred_err * c.act * baseSlotLr * 0.40;
+                float kv[8];
+                float norm2 = 0.0;
+                for (int ch = 0; ch < 8; ++ch) {
+                    uint wword = (ch < 4) ? c.w_lat_lo : c.w_lat_hi;
+                    float k    = float(bitfieldExtract(int(wword), (ch & 3) * 8, 8)) / 127.0;
+                    if (s_rv[ch] >= 0.0004) k += mod * (0.05 - c.act * k);
+                    else k = 0.0;
+                    kv[ch] = k;
+                    norm2 += k * k;
+                }
+                uint  cBirth = bitfieldExtract(c.active_mask, 17, 3);
+                float invN   = inversesqrt(max(norm2, 1e-6));
+                float n2     = 0.0;
+                for (int ch = 0; ch < 8; ++ch) {
+                    kv[ch] *= invN;
+                    if (uint(ch) == cBirth && abs(kv[ch]) < 0.50) kv[ch] = (kv[ch] >= 0.0) ? 0.50 : -0.50;
+                    n2 += kv[ch] * kv[ch];
+                }
+                float invN2 = inversesqrt(max(n2, 1e-6));
+                uint wlo = 0u, whi = 0u;
+                for (int ch = 0; ch < 8; ++ch) {
+                    int kq = clamp(int(round(kv[ch] * invN2 * 127.0)), -127, 127);
+                    if (ch < 4) wlo |= uint(kq & 0xFF) << uint(ch * 8);
+                    else        whi |= uint(kq & 0xFF) << uint((ch - 4) * 8);
+                }
+                c.w_lat_lo = wlo;
+                c.w_lat_hi = whi;
+            }
+            uint ageE = min((c.flags_role >> 16u) + 1u, 65535u);
+            c.flags_role = (c.flags_role & 0xFFFFu) | (ageE << 16u);
+            Pool[idx] = c;
+            HotA[idx] = packHalf2x16(vec2(c.act, c.pred_err));
+
+            uint eslot = DenseDyn[di].aux_w;
+            if (eslot < 128u) {
+                uint ei = aid * 128u + eslot;
+                DenseEyes[ei].trace      = c.trace;
+                DenseEyes[ei].eye_lat_lo = c.w_lat_lo;
+                DenseEyes[ei].eye_lat_hi = c.w_lat_hi;
+            }
+            continue;
+        }
+
+        // Protected / non-Col(3) relays skip learning cleanly
+        if (role != 3u && (owner != 3u || isOwner4)) {
+            HotA[idx] = packHalf2x16(vec2(c.act, c.pred_err));
+            continue;
+        }
+
+        bool  isCogCol = (role == 1u);
+        ivec3 gp       = ivec3(int(localIdx & 31u), int((localIdx >> 5u) & 31u), int((localIdx >> 10u) & 31u));
+
+        // --- 1. Local Error + 2-bit Ternary HEP ---
+        float new_err;
+        if (role == 3u) {
+            if      (gp.y == 14) new_err = e01.x;
+            else if (gp.y == 15) new_err = e01.y;
+            else                 new_err = e2t.x;
+            atomicAdd(Stats[aid].err_accum_q16, uint(clamp(abs(e2t.y), 0.0, 4.0) * 65536.0));
+            atomicAdd(Stats[aid].err_samples, 1u);
+        } else {
+            int st = (gp.x >= 10) ? 2 : 1;
+            float e0 = readNbrErr(base, gp, ivec3(1,  0,  0));
+            float e1 = readNbrErr(base, gp, ivec3(1,  st, 0));
+            float e2 = readNbrErr(base, gp, ivec3(1, -st, 0));
+            float e3 = readNbrErr(base, gp, ivec3(1,  0,  st));
+            float e4 = readNbrErr(base, gp, ivec3(1,  0, -st));
+            float e5 = readNbrErr(base, gp, ivec3(2,  0,  0));
+            float back_err = e0 * 0.45 + (e1 + e2 + e3 + e4 + e5) * 0.11;
+
+            float h0 = ternaryAddFast(c.seed_hash, 0, e01.x);
+            float h1 = ternaryAddFast(c.seed_hash, 1, e01.x);
+            float h2 = ternaryAddFast(c.seed_hash, 2, e01.y);
+            float h3 = ternaryAddFast(c.seed_hash, 3, e01.y);
+            float h4 = ternaryAddFast(c.seed_hash, 4, e2t.x);
+            float h5 = ternaryAddFast(c.seed_hash, 5, e2t.y);
+            float skip_scale = inversesqrt(float(max(12 - gp.x, 1)));
+            float hep        = skip_scale * (0.28 * (h0 + h1) + 0.28 * (h2 + h3) + 0.16 * h4 + 0.18 * h5);
+            float deriv      = max(1.0 - c.act * c.act, 0.25);
+            new_err = clamp((0.30 * back_err + 0.70 * hep) * deriv, -2.0, 2.0);
+        }
+
+        c.morph_x  = 0.95 * c.morph_x + 0.05 * c.act;
+        c.morph_y  = 0.95 * c.morph_y + 0.05 * abs(c.act - c.morph_x);
+        c.pred_err = new_err;
+
+        // --- 2. 4-Pole Diagonal RTRL + iPC Stats (Col 3 relays) ---
+        float lp_i = 0.0, var_act_i = 0.25, mu_act_i = 0.0, rtrl_elig = 0.0;
+        if (isCogCol) {
+            c.trace = is_ep0 ? 0.0 : clamp(0.955 * c.trace + 0.12 * c.act, -1.0, 1.0);
+
+            const vec4 RTRL_LAM = vec4(0.80, 0.92, 0.97, 0.99);
+            vec4 z = vec4(unpackHalf2x16(Rtrl[idx].x), unpackHalf2x16(Rtrl[idx].y));
+            if (is_ep0 || any(isnan(z)) || any(isinf(z))) {
+                z = vec4(0.0);
+            } else {
+                float sens = clamp(c.act * max(1.0 - c.act * c.act, 0.20), -1.0, 1.0);
+                z = clamp(RTRL_LAM * z + (vec4(1.0) - RTRL_LAM) * sens, -2.0, 2.0);
+            }
+            Rtrl[idx] = uvec2(packHalf2x16(z.xy), packHalf2x16(z.zw));
+            rtrl_elig = dot(z, rtrl_w);
+
+            vec4 pcs = PcStats[idx];
+            if (any(isnan(pcs)) || any(isinf(pcs))) pcs = vec4(0.0);
+            float err_ipc = clamp(abs(c.act - 0.5 * (c.trace + c.morph_z)), 0.0, 2.0);
+            pcs.x = 0.92 * pcs.x + 0.08 * err_ipc;
+            pcs.y = 0.99 * pcs.y + 0.01 * err_ipc;
+            pcs.z = 0.95 * pcs.z + 0.05 * c.act;
+            float dv = c.act - pcs.z;
+            pcs.w = 0.95 * pcs.w + 0.05 * (dv * dv);
+            PcStats[idx] = pcs;
+
+            lp_i      = max(0.0, pcs.y - pcs.x);
+            mu_act_i  = pcs.z;
+            var_act_i = pcs.w;
+        } else {
+            c.morph_z = abs(new_err);
+            c.trace   = 0.90 * c.trace + 0.10 * abs(c.act);
+        }
+
+        // --- 3. 3-Factor Neuromodulated Plasticity Rate ---
+        uint  age        = min((c.flags_role >> 16u) + 1u, 65535u);
+        bool  myelinated = (isCogCol && age > 1600u && c.morph_y > 0.14 && c.energy > 0.85);
+        float lrEff      = myelinated ? (baseSlotLr * 0.25) : baseSlotLr;
+        if (isCogCol && lrEff > 0.0) {
+            bool isAssocHub = ((c.seed_hash & 15u) == 0u);
+            if (isAssocHub) lrEff *= 1.35;
+            else if (abs(c.act) < 0.08) lrEff *= 0.25;
+            lrEff *= clamp(0.85 + 2.5 * lp_i, 0.65, 1.75) * mod_lr;
+        }
+
+        // --- 4. Read pres[0..7] from 4 KB LDS via pre-packed DenseCore.src_pack! ---
+        uint sp0 = DenseCore[di].src_pack[0];
+        uint sp1 = DenseCore[di].src_pack[1];
+        uint sp2 = DenseCore[di].src_pack[2];
+        uint sp3 = DenseCore[di].src_pack[3];
+
+        float pres[8];
+        pres[0] = readSrcHotB(base, sp0 & 0xFFFFu);
+        pres[1] = readSrcHotB(base, sp0 >> 16u);
+        pres[2] = readSrcHotB(base, sp1 & 0xFFFFu);
+        pres[3] = readSrcHotB(base, sp1 >> 16u);
+        pres[4] = readSrcHotB(base, sp2 & 0xFFFFu);
+        pres[5] = readSrcHotB(base, sp2 >> 16u);
+        pres[6] = readSrcHotB(base, sp3 & 0xFFFFu);
+        pres[7] = readSrcHotB(base, sp3 >> 16u);
+
+        // Compact bitmask lockMask (0 VGPR array spills!)
+        uint lockMask = 0u;
+        if (role == 3u) {
+            if (gest) {
+                lockMask = 0xFFu;
+            } else {
+                // Only slots owned by Col(3) are plastic on phase >= 2; Col(0) core slots stay locked!
+                uint col3_m = (DenseDyn[di].aux_w >> 8u) & 0xFFu;
+                uint core_m = DenseDyn[di].aux_w & 0xFFu;
+                lockMask    = core_m & ~col3_m;
+            }
+        }
+
+        uint newPacked = 0u, newMask = 0u, synCnt = 0u;
+        float eff_err = isCogCol ? clamp(c.pred_err + 0.40 * e2t.y * rtrl_elig, -2.5, 2.5) : c.pred_err;
+        for (int k = 0; k < 8; ++k) {
+            int  sh     = getShadow(c, k);
+            uint prevTq = bitfieldExtract(c.w_local_packed, k * 2, 2);
+            bool locked = ((lockMask >> uint(k)) & 1u) != 0u;
+            if (!locked && lrEff > 0.0 && abs(pres[k]) > 0.02) {
+                sh = clamp(sh + clamp(int(round(eff_err * pres[k] * lrEff * 16.0)), -8, 8), -120, 120);
+            }
+            setShadow(c, k, sh);
+            uint tq = locked ? prevTq : quantizeTernary(sh, prevTq);
+            newPacked |= (tq << (k * 2));
+            if (tq != 0u) { newMask |= (1u << k); synCnt++; }
+        }
+        c.w_local_packed = (c.w_local_packed & 0xFFFF0000u) | newPacked;
+        c.active_mask    = (c.active_mask & 0xFFFF8000u) | newMask; // Preserve PRISM_NDP_BORN_BIT!
+
+        // --- 5. Anti-Collapse Homeostatic Bias ---
+        int biasSh    = bitfieldExtract(int(c.flags_role), 8, 8);
+        int newBiasSh = biasSh;
+        if (isCogCol && !myelinated && (pc.phys_step & 15u) == 15u && age >= 32u) {
+            if (var_act_i < 0.04) {
+                if      (mu_act_i >  0.15) newBiasSh = clamp(biasSh - 2, -48, 4);
+                else if (mu_act_i < -0.15) newBiasSh = clamp(biasSh + 2, -48, 4);
+                else                       newBiasSh = clamp(biasSh + ((biasSh < 0) ? 1 : -1), -48, 4);
+            } else if (mu_act_i >  0.35) {
+                newBiasSh = clamp(biasSh - 2, -48, 4);
+            } else if (mu_act_i < -0.35) {
+                newBiasSh = clamp(biasSh + 2, -48, 4);
+            }
+        }
+        uint bTag = (newBiasSh > 4) ? 1u : ((newBiasSh <= -36) ? 3u : ((newBiasSh <= -12) ? 2u : 0u));
+        c.flags_role = (c.flags_role & 0xF0u) | role | (bTag << 2u) | (uint(newBiasSh & 0xFF) << 8u) | (age << 16u);
+
+        // --- 6. Cognitive DNA + F3 Dale's Law E/I Plasticity ---
+        uvec2 dna = Dna[idx];
+        bool dna_dirty = false;
+        if (isCogCol && lrEff > 0.0) {
+            vec4 g0123 = unpackSnorm4x8(dna.x);
+            vec4 g45tl = unpackSnorm4x8(dna.y);
+            float ph0 = pres[0] + pres[2] + pres[4] + pres[6];
+            float ph1 = pres[1] * pres[3];
+            float ph2 = pres[0] * (1.0 - max(pres[1], 0.0));
+            float ph3 = c.act - c.morph_z;
+            float ph4 = c.morph_z;
+            float ph5 = c.trace;
+
+            float g0 = g0123.x + clamp(0.003 * eff_err * ph0, -0.03, 0.03);
+            float g1 = g0123.y + clamp(0.003 * eff_err * ph1, -0.03, 0.03);
+            float g2 = g0123.z + clamp(0.003 * eff_err * ph2, -0.03, 0.03);
+            float g3 = g0123.w + clamp(0.003 * eff_err * ph3, -0.03, 0.03);
+            float g4 = g45tl.x + clamp(0.003 * eff_err * ph4, -0.03, 0.03);
+            float g5 = g45tl.y + clamp(0.003 * eff_err * ph5, -0.03, 0.03);
+
+            if ((c.seed_hash % 5u) == 0u) g2 = clamp(g2 + 0.004, -1.2, 1.2); // Inhibitory VETO
+            else                          g0 = max(g0, -0.15);               // Excitatory Dale bias
+
+            float nrm = sqrt(max(g0*g0 + g1*g1 + g2*g2 + g3*g3 + g4*g4 + g5*g5, 1e-6));
+            float scl = (nrm > 1.25) ? (1.25 / nrm) : ((nrm < 0.75) ? (0.75 / nrm) : 1.0);
+            dna.x = packSnorm4x8(vec4(g0, g1, g2, g3) * scl);
+            dna.y = packSnorm4x8(vec4(g4 * scl, g5 * scl, g45tl.z, g45tl.w));
+            Dna[idx]  = dna;
+            dna_dirty = true;
+        }
+
+        // --- 7. Sparse Axon Rewiring (1/8 steps, only when lrEff > 0) ---
+        uint h = hash32(c.seed_hash ^ (pc.phys_step * 747796405u + idx * 2891336453u));
+        bool axon_dirty = false;
+        if (lrEff > 0.0 && (pc.phys_step & 7u) == (localIdx & 7u)) {
+            for (int a = 0; a < 2; ++a) {
+                if (((lockMask >> uint(6 + a)) & 1u) != 0u) continue;
+                uint curDst = (a == 0) ? c.axon_dst0 : c.axon_dst1;
+                float curScore = -1.0;
+                if (curDst < 32768u) {
+                    NeuroMetaCluster dn = Pool[base + curDst];
+                    uint dr = dn.flags_role & 3u;
+                    if (dr == 0u && ((dn.flags_role & 128u) != 0u)) dr = (dn.flags_role >> 2u) & 3u;
+                    float curRoleBonus = (gp.x >= 9) ? ((dr == 1u) ? 0.08 : 0.0) : ((dr == 2u) ? 0.05 : 0.0);
+                    if (dr != 0u) curScore = dn.morph_y + curRoleBonus;
+                }
+                if (isCogCol && curScore >= 0.0) continue;
+                uint rh = hash32(h ^ (uint(a) * 0x9E3779B9u + 17u));
+                int sx = (role == 3u) ? (9 + int(rh % 3u)) : (6 + int(rh % 3u));
+                int sy = 4 + int((rh >> 8u)  % 24u);
+                int sz = 4 + int((rh >> 16u) % 24u);
+                uint cand = flatIdx(ivec3(sx, sy, sz));
+                NeuroMetaCluster cn = Pool[base + cand];
+                uint cr = cn.flags_role & 3u;
+                bool cSubSh = (cr == 0u) && ((cn.flags_role & 128u) != 0u);
+                if (cSubSh) cr = (cn.flags_role >> 2u) & 3u;
+                uint co = cSubSh ? 0u : ((cr == 2u) ? 0u : bitfieldExtract(cn.w_local_packed, 26, 2));
+                bool eyeVentralOk = !isCogCol || (cr == 2u);
+                if (cr != 0u && cand != c.axon_dst0 && cand != c.axon_dst1 && eyeVentralOk && (role != 3u || co == 3u)) {
+                    float roleBonus = (gp.x >= 9) ? ((cr == 1u) ? 0.08 : 0.0) : ((cr == 2u) ? 0.05 : 0.0);
+                    if (curScore < 0.0 || (cn.morph_y + roleBonus) > curScore + 0.04) {
+                        if (a == 0) c.axon_dst0 = cand;
+                        else        c.axon_dst1 = cand;
+                        setShadow(c, 6 + a, ((rh & 1u) != 0u) ? 14 : -14);
+                        axon_dirty = true;
+                    }
+                }
+            }
+        }
+
+        // --- 8. Energy / Residual / Motor c2 + m2 ---
+        if (isCogCol) {
+            float util = c.morph_y + 0.25 * c.trace;
+            c.energy = clamp(c.energy + ((util > 0.04 && synCnt > 0u) ? 0.012 : -0.007), 0.0, 1.0);
+            uint resQ    = bitfieldExtract(c.active_mask, 24, 8);
+            float errSig = clamp(abs(c.act - c.trace) + 0.35 * c.morph_y, 0.0, 1.0);
+            uint nResQ   = uint(clamp(round((0.90 * (float(resQ) / 255.0) + 0.10 * errSig) * 255.0), 0.0, 255.0));
+            uint cool    = bitfieldExtract(c.active_mask, 18, 6);
+            if (cool > 0u) cool--;
+            c.active_mask = bitfieldInsert(c.active_mask, cool, 18, 6);
+            c.active_mask = bitfieldInsert(c.active_mask, nResQ, 24, 8);
+        } else {
+            c.energy = 1.0;
+            if (lrEff > 0.0) {
+                if (gest) {
+                    uint pIdx = base + flatIdx(ivec3(14, gp.y, gp.z));
+                    float eb  = Pool[pIdx].pred_err + 0.008 * c.pred_err * (aid < 8u ? 0.5 : 1.0);
+                    Pool[pIdx].pred_err = (isnan(eb) || isinf(eb)) ? 0.0 : clamp(eb, -1.5, 1.5);
+                }
+                uint c2 = bitfieldExtract(c.w_local_packed, 20, 10);
+                uint ridx = 0u;
+                bool valid = false;
+                if (c2 > 0u && c2 <= 800u) {
+                    uint cc = c2 - 1u;
+                    ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                    if ((Pool[base + ridx].flags_role & 3u) == 1u && bitfieldExtract(Pool[base + ridx].w_local_packed, 26, 2) == 3u) valid = true;
+                }
+                if (!valid) {
+                    uint rh = hash32(h ^ 0x517CC1B7u);
+                    uint rx = 10u + (rh & 1u), ry = 6u + ((rh >> 8u) % 20u), rz = 6u + ((rh >> 16u) % 20u);
+                    uint cand = rx + (ry << 5u) + (rz << 10u);
+                    if ((Pool[base + cand].flags_role & 3u) == 1u && bitfieldExtract(Pool[base + cand].w_local_packed, 26, 2) == 3u) {
+                        uint code = (rx - 10u) * 400u + (ry - 6u) * 20u + (rz - 6u) + 1u;
+                        c.w_local_packed = bitfieldInsert(c.w_local_packed, code, 20, 10);
+                        c.w_local_packed = bitfieldInsert(c.w_local_packed, ((rh & 2u) != 0u) ? 1u : 2u, 30, 2);
+                    }
+                } else {
+                    float rAct = 0.50 * unpackHalf2x16(HotB[base + ridx]).x + 0.80 * Pool[base + ridx].trace;
+                    if (abs(rAct) > 0.04 && abs(c.pred_err * rAct * lrEff) > 0.03) {
+                        c.w_local_packed = bitfieldInsert(c.w_local_packed, (c.pred_err * rAct >= 0.0) ? 1u : 2u, 30, 2);
+                    }
+                }
+                uint m2Idx = base + flatIdx(ivec3(13, gp.y, gp.z));
+                NeuroMetaCluster m2 = Pool[m2Idx];
+                uint words[6] = uint[6](m2.w_local_packed, m2.w_lat_lo, m2.w_lat_hi, m2.axon_dst0, m2.axon_dst1, m2.seed_hash);
+                bool m2Dirty = false;
+                for (int j = 0; j < 12; ++j) {
+                    int w = j >> 1, s2 = j & 1;
+                    uint slot12 = (words[w] >> uint(s2 * 12)) & 0xFFFu;
+                    uint ac = slot12 & 1023u, rtq = (slot12 >> 10u) & 3u;
+                    if (ac > 0u && ac <= 800u) {
+                        uint cc = ac - 1u;
+                        uint aridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                        NeuroMetaCluster arn = Pool[base + aridx];
+                        if ((arn.flags_role & 3u) == 1u && bitfieldExtract(arn.w_local_packed, 26, 2) == 3u) {
+                            float rAct = 0.40 * unpackHalf2x16(HotB[base + aridx]).x + 0.80 * arn.trace;
+                            if (abs(rAct) > 0.04) {
+                                int jj  = j & 7;
+                                int rsh = (jj < 4) ? bitfieldExtract(int(m2.crc32c), jj * 8, 8) : bitfieldExtract(int(m2.active_mask), (jj - 4) * 8, 8);
+                                rsh = clamp(rsh + clamp(int(round(c.pred_err * rAct * lrEff * 6.0)), -8, 8), -120, 120);
+                                if (jj < 4) m2.crc32c      = bitfieldInsert(m2.crc32c, uint(rsh & 0xFF), jj * 8, 8);
+                                else        m2.active_mask = bitfieldInsert(m2.active_mask, uint(rsh & 0xFF), (jj - 4) * 8, 8);
+                                words[w] = bitfieldInsert(words[w], ac | (quantizeTernary(rsh, rtq) << 10u), s2 * 12, 12);
+                                m2Dirty  = true;
+                            }
+                        }
+                    }
+                }
+                if (m2Dirty) {
+                    m2.flags_role = 0u;
+                    m2.w_local_packed = words[0]; m2.w_lat_lo = words[1]; m2.w_lat_hi = words[2];
+                    m2.axon_dst0 = words[3]; m2.axon_dst1 = words[4]; m2.seed_hash = words[5];
+                    Pool[m2Idx] = m2;
+                    uint out_ax = uint(gp.y - 14) * 2u + uint(gp.z - 15);
+                    if (out_ax < 6u) {
+                        for (int w = 0; w < 6; ++w) {
+                            uint dp = DenseM2[aid * 6u + out_ax].m2_pack[w];
+                            for (int s2 = 0; s2 < 2; ++s2) {
+                                uint tq = (words[w] >> uint(s2 * 12 + 10)) & 3u;
+                                if (tq == 1u || tq == 2u) dp = bitfieldInsert(dp, tq, s2 * 16 + 11, 2);
+                            }
+                            DenseM2[aid * 6u + out_ax].m2_pack[w] = dp;
+                        }
+                    }
+                }
+                DenseDyn[di].aux_z = bitfieldInsert(dn_az, bitfieldExtract(c.w_local_packed, 30, 2), 27, 2);
+            }
+        }
+        local_syn_sum += synCnt;
+
+        if (isnan(c.act) || isinf(c.act)) c.act = 0.0;
+        if (isnan(c.trace) || isinf(c.trace)) c.trace = 0.0;
+        if (isnan(c.pred_err) || isinf(c.pred_err)) c.pred_err = 0.0;
+        c.act      = clamp(c.act, -1.0, 1.0);
+        c.trace    = clamp(c.trace, 0.0, 2.0);
+        c.pred_err = clamp(c.pred_err, -2.0, 2.0);
+        Pool[idx]  = c;
+        HotA[idx]  = packHalf2x16(vec2(c.act, c.pred_err));
+
+        // Sync ONLY mutated fields to DenseCore (0 redundant VRAM writes on frozen slots!)
+        if (lrEff > 0.0) {
+            DenseCore[di].w_local_packed = c.w_local_packed;
+            if (dna_dirty) {
+                DenseCore[di].dna_lo = dna.x;
+                DenseCore[di].dna_hi = dna.y;
+            }
+            if (axon_dirty && isCogCol) {
+                uint e6 = 0xFFFFu, e7 = 0xFFFFu;
+                if (c.axon_dst0 < 32768u) {
+                    uint l6 = VoxToLocal[base + c.axon_dst0];
+                    e6 = (l6 < 2048u) ? l6 : (((Pool[base + c.axon_dst0].flags_role & 128u) != 0u) ? (0x8000u | (c.axon_dst0 & 0x7FFFu)) : 0xFFFFu);
+                }
+                if (c.axon_dst1 < 32768u) {
+                    uint l7 = VoxToLocal[base + c.axon_dst1];
+                    e7 = (l7 < 2048u) ? l7 : (((Pool[base + c.axon_dst1].flags_role & 128u) != 0u) ? (0x8000u | (c.axon_dst1 & 0x7FFFu)) : 0xFFFFu);
+                }
+                DenseCore[di].src_pack[3] = (e6 & 0xFFFFu) | ((e7 & 0xFFFFu) << 16u);
+            }
+        }
+        if (newBiasSh != biasSh) {
+            DenseCore[di].meta_pack = bitfieldInsert(DenseCore[di].meta_pack, uint(newBiasSh & 0xFF), 24, 8);
+        }
+    }
+
+    // 1 atomicAdd per thread instead of 10 per thread!
+    if (local_syn_sum > 0u) atomicAdd(Stats[aid].synapse_count, local_syn_sum);
+}

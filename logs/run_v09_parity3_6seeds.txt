@@ -1,0 +1,24 @@
+[FINAL_PARITY3 SUMMARY] Accuracy=5/8 | Frozen_MAE=0.6193
+[TOPOLOGY] Layers X4..X9: [6 | 36, 40, 47, 31 | 4] | Axons(to_in=150, internal=141) | RelayBias(0:94, +0.85:5, -0.85:44, Octant-1.85:11)
+[VERIFY] Active=164 (stats=164) | LongAxons=291 | BrakeHits=9 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=101 | Final=5/8(MAE=0.6193) | BestProbe=7/8(0.5979) | First8/8=@-1 st(-1.0 ms) | Active=164 | GPU=1672.7 ms
+[FINAL_PARITY3 SUMMARY] Accuracy=7/8 | Frozen_MAE=0.6363
+[TOPOLOGY] Layers X4..X9: [6 | 39, 47, 55, 48 | 4] | Axons(to_in=157, internal=194) | RelayBias(0:126, +0.85:12, -0.85:45, Octant-1.85:6)
+[VERIFY] Active=199 (stats=199) | LongAxons=351 | BrakeHits=10 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=202 | Final=7/8(MAE=0.6363) | BestProbe=7/8(0.6363) | First8/8=@-1 st(-1.0 ms) | Active=199 | GPU=1676.5 ms
+[FINAL_PARITY3 SUMMARY] Accuracy=6/8 | Frozen_MAE=0.6239
+[TOPOLOGY] Layers X4..X9: [6 | 40, 51, 56, 39 | 4] | Axons(to_in=167, internal=175) | RelayBias(0:114, +0.85:6, -0.85:53, Octant-1.85:13)
+[VERIFY] Active=196 (stats=196) | LongAxons=342 | BrakeHits=35 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=303 | Final=6/8(MAE=0.6239) | BestProbe=7/8(0.6240) | First8/8=@-1 st(-1.0 ms) | Active=196 | GPU=1687.3 ms
+[FINAL_PARITY3 SUMMARY] Accuracy=6/8 | Frozen_MAE=0.6086
+[TOPOLOGY] Layers X4..X9: [6 | 39, 44, 45, 44 | 4] | Axons(to_in=152, internal=152) | RelayBias(0:128, +0.85:9, -0.85:33, Octant-1.85:2)
+[VERIFY] Active=182 (stats=182) | LongAxons=304 | BrakeHits=10 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=404 | Final=6/8(MAE=0.6086) | BestProbe=7/8(0.5435) | First8/8=@-1 st(-1.0 ms) | Active=182 | GPU=1691.6 ms
+[FINAL_PARITY3 SUMMARY] Accuracy=7/8 | Frozen_MAE=0.5305
+[TOPOLOGY] Layers X4..X9: [6 | 38, 42, 45, 39 | 4] | Axons(to_in=154, internal=147) | RelayBias(0:97, +0.85:7, -0.85:49, Octant-1.85:11)
+[VERIFY] Active=174 (stats=174) | LongAxons=301 | BrakeHits=1 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=505 | Final=7/8(MAE=0.5305) | BestProbe=7/8(0.5305) | First8/8=@-1 st(-1.0 ms) | Active=174 | GPU=1675.2 ms
+[FINAL_PARITY3 SUMMARY] Accuracy=6/8 | Frozen_MAE=0.5614
+[TOPOLOGY] Layers X4..X9: [6 | 38, 44, 42, 42 | 4] | Axons(to_in=151, internal=147) | RelayBias(0:101, +0.85:7, -0.85:48, Octant-1.85:10)
+[VERIFY] Active=176 (stats=176) | LongAxons=298 | BrakeHits=1 | NaN/Inf=0 | 100% PASS
+[V09 SUMMARY] seed=1337 | Final=6/8(MAE=0.5614) | BestProbe=7/8(0.5571) | First8/8=@-1 st(-1.0 ms) | Active=176 | GPU=1661.7 ms

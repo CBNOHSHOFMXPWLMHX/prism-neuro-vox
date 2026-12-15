@@ -1,0 +1,299 @@
+#version 450
+#include "prism_io_bus.glsl"
+
+layout(local_size_x = 16) in;
+
+struct ChaseAgent {
+    vec4  pos_yaw;       // xyz, yaw
+    vec4  att_vel;       // pitch, speed, prev_dist, pad
+    vec4  prey_pos;      // xyz, phase
+    vec4  hunter_pos;    // xyz, active (0/1)
+    float reward_accum;
+    float min_sdf_accum;
+    uint  captures;
+    uint  caught_count;
+    uint  wall_cols;
+    uint  step_in_ep;
+    uint  pad0;
+    uint  pad1;
+};
+
+layout(set = 0, binding = 0, std430) buffer ChaseAgentSSBO { ChaseAgent Ch[]; };
+
+layout(push_constant) uniform ChasePC {
+    uint  stage;
+    uint  step_id;
+    uint  ep_seed;
+    uint  mode;       // 0 = step, 1 = reset_episode (keep stats), 2 = reset_all
+    float eps_scale;
+    float base_lr;
+    uint  exam_half;  // 1 = frozen (Exam / Eval)
+} pc;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float rand01(inout uint s) {
+    s = hash_u32(s);
+    return float(s & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float randSym(inout uint s) {
+    return rand01(s) * 2.0 - 1.0;
+}
+
+void droneBasis(float yaw, float pitch, out vec3 fwd, out vec3 right, out vec3 up) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    fwd   = vec3(cp * cy, cp * sy, sp);
+    right = vec3(sy, -cy, 0.0);
+    up    = vec3(-sp * cy, -sp * sy, cp);
+}
+
+float sampleWorldSdf(vec3 p) {
+    float boxD = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 5.5 - abs(p.z));
+    if (boxD <= 0.0) return boxD;
+    ivec3 cc = ivec3(
+        clamp((p.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((p.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((p.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+    );
+    return min(boxD, unpackHalf2x16(WorldPack[uint(cc.x) + (uint(cc.y) << 5u) + (uint(cc.z) << 10u)]).x);
+}
+
+vec3 sdfGrad3D(vec3 p) {
+    const float e = 0.25;
+    vec3 g = vec3(
+        sampleWorldSdf(p + vec3(e, 0.0, 0.0)) - sampleWorldSdf(p - vec3(e, 0.0, 0.0)),
+        sampleWorldSdf(p + vec3(0.0, e, 0.0)) - sampleWorldSdf(p - vec3(0.0, e, 0.0)),
+        sampleWorldSdf(p + vec3(0.0, 0.0, e)) - sampleWorldSdf(p - vec3(0.0, 0.0, e))
+    );
+    float l = length(g);
+    return (l > 1e-4) ? (g / l) : normalize(-p + vec3(0.01, -0.02, 0.015));
+}
+
+vec3 spawnSafePrey(inout uint rng, vec3 avoid, float minDist, float maxDist) {
+    for (int k = 0; k < 24; ++k) {
+        vec3 cand = vec3(
+            randSym(rng) * 5.2,
+            randSym(rng) * 5.2,
+            randSym(rng) * 3.4
+        );
+        float d = length(cand - avoid);
+        if (sampleWorldSdf(cand) > 0.75 && d >= minDist && d <= maxDist) return cand;
+    }
+    return vec3(4.2, -4.2, 1.5);
+}
+
+vec3 spawnSafeHunter(inout uint rng, vec3 avoid, float minDist) {
+    for (int k = 0; k < 24; ++k) {
+        vec3 cand = vec3(
+            randSym(rng) * 6.4,
+            randSym(rng) * 6.4,
+            randSym(rng) * 3.8
+        );
+        if (sampleWorldSdf(cand) > 0.75 && length(cand - avoid) >= minDist) return cand;
+    }
+    return vec3(-5.0, 5.0, -2.0);
+}
+
+float evalTrialReward(ChaseAgent a, float cmdYaw, float cmdPitch, float cmdThr) {
+    float turnRate = 0.25 - 0.04 * cmdThr;
+    float nyaw     = a.pos_yaw.w + turnRate * cmdYaw;
+    float npitch   = 0.90 * cmdPitch;
+    float nv       = 0.30 + 0.08 * cmdThr;
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3  np_t  = a.pos_yaw.xyz + fwd * nv;
+    float sdf_t = sampleWorldSdf(np_t);
+    float r     = (sdf_t < 0.50) ? -1.25 : 0.0;
+    float prox  = smoothstep(1.30, 0.50, sdf_t);
+    r -= 0.45 * prox;
+    float dP_t  = length(a.prey_pos.xyz - np_t);
+    r += clamp((a.att_vel.z - dP_t) * 0.85, -0.25, 0.55);
+    if (a.hunter_pos.w > 0.5) {
+        float dH_t = length(np_t - a.hunter_pos.xyz);
+        if (dH_t < 2.2) {
+            float danger = (2.2 - dH_t) / 2.2;
+            r -= 0.15 * danger * danger;
+        }
+    }
+    return r;
+}
+
+void writeBus(uint aid, ChaseAgent a, float r, float errY, float errP, float errT, float td) {
+    Body[aid].pos_yaw  = a.pos_yaw;
+    Body[aid].att_meta = vec4(a.att_vel.x, a.att_vel.y, 0.0, 0.0);
+    Body[aid].emit0    = vec4(a.prey_pos.xyz, 1.0);
+    Body[aid].emit1    = (a.hunter_pos.w > 0.5)
+                       ? vec4(a.hunter_pos.xyz, -1.15)
+                       : vec4(0.0, 0.0, 0.0, 0.0);
+
+    float slot_lr = 0.0, slot_eps = 0.0;
+    uint  flags   = 0u;
+    if (pc.exam_half != 0u || aid < 2u) {
+        flags = 1u | 4u; // FROZEN | NO_GROWTH
+    } else if (aid < 8u) {
+        slot_lr  = pc.base_lr * 0.30;
+        slot_eps = pc.eps_scale * 0.25;
+    } else {
+        slot_lr  = pc.base_lr * 0.75;
+        slot_eps = pc.eps_scale * 0.45;
+    }
+
+    Ctrl[aid].reward        = r;
+    Ctrl[aid].lr            = slot_lr;
+    Ctrl[aid].eps           = slot_eps;
+    Ctrl[aid].context_phase = 1u;
+    Ctrl[aid].slot_flags    = flags;
+    Ctrl[aid].step_seed     = hash_u32(pc.step_id * 37u + aid * 131u + pc.ep_seed);
+    Ctrl[aid].pad0          = packHalf2x16(vec2(errY, errP));
+    Ctrl[aid].pad1          = packHalf2x16(vec2(errT, td));
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+
+    ChaseAgent a = Ch[aid];
+    uint rng = hash_u32(pc.ep_seed * 73856093u ^ (aid * 19349663u) ^ (pc.step_id * 83492791u));
+
+    if (pc.mode >= 1u) {
+        float initYaw = (pc.exam_half != 0u) ? (float(pc.ep_seed & 3u) * 1.57) : (float(aid) * 0.3927);
+        a.pos_yaw    = vec4(0.0, 0.0, 0.0, initYaw);
+        a.att_vel    = vec4(0.0, 0.30, 0.0, 0.0);
+        a.prey_pos   = vec4(spawnSafePrey(rng, vec3(0.0), 4.5, 6.5), rand01(rng) * 6.283185);
+        float hOn    = (pc.stage >= 1u) ? 1.0 : 0.0;
+        a.hunter_pos = vec4(spawnSafeHunter(rng, vec3(0.0), 6.0), hOn);
+        a.att_vel.z  = length(a.prey_pos.xyz - a.pos_yaw.xyz);
+        a.step_in_ep = 0u;
+        if (pc.mode == 2u) {
+            a.reward_accum  = 0.0;
+            a.min_sdf_accum = 0.0;
+            a.captures      = 0u;
+            a.caught_count  = 0u;
+            a.wall_cols     = 0u;
+        }
+        Ch[aid] = a;
+        writeBus(aid, a, 0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Exact 6-DoF motor parity with maze3d/agent_env.comp
+    float yawRaw   = 0.5 * (Motor[aid].axis[0] + Motor[aid].axis[1]);
+    float pitchRaw = 0.5 * (Motor[aid].axis[2] + Motor[aid].axis[3]);
+    float thrRaw   = 0.5 * (Motor[aid].axis[4] + Motor[aid].axis[5]);
+
+    float dY = 0.0, dP = 0.0, dT = 0.0;
+    if (pc.exam_half == 0u && aid >= 2u && pc.eps_scale > 0.0) {
+        float eps = (aid < 8u) ? (pc.eps_scale * 0.25) : (pc.eps_scale * 0.45);
+        float uY = randSym(rng), uP = randSym(rng), uT = randSym(rng);
+        dY = ((uY >= 0.0) ? (0.35 + 0.65 * uY) : (-0.35 + 0.65 * uY)) * eps;
+        dP = ((uP >= 0.0) ? (0.35 + 0.65 * uP) : (-0.35 + 0.65 * uP)) * eps;
+        dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * eps;
+        if (yawRaw   + dY >  1.0 || yawRaw   + dY < -1.0) dY = -dY;
+        if (pitchRaw + dP >  1.0 || pitchRaw + dP < -1.0) dP = -dP;
+        if (thrRaw   + dT >  1.0 || thrRaw   + dT < -1.0) dT = -dT;
+    }
+
+    float cmdYaw   = clamp(yawRaw   + dY, -1.0, 1.0);
+    float cmdPitch = clamp(pitchRaw + dP, -1.0, 1.0);
+    float cmdThr   = clamp(thrRaw   + dT, -1.0, 1.0);
+    float actual_dY = cmdYaw   - yawRaw;
+    float actual_dP = cmdPitch - pitchRaw;
+    float actual_dT = cmdThr   - thrRaw;
+
+    float turnRate = 0.25 - 0.04 * cmdThr;
+    float nyaw     = a.pos_yaw.w + turnRate * cmdYaw;
+    float npitch   = 0.90 * cmdPitch;
+    float nv       = 0.30 + 0.08 * cmdThr;
+
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3 np = a.pos_yaw.xyz + fwd * nv;
+
+    float errY = 0.0, errP = 0.0, errT = 0.0, td = 0.0;
+    if (pc.exam_half == 0u && aid >= 2u) {
+        float r0 = evalTrialReward(a, yawRaw, pitchRaw, thrRaw);
+        float ry = evalTrialReward(a, cmdYaw, pitchRaw, thrRaw);
+        float rp = evalTrialReward(a, yawRaw, cmdPitch, thrRaw);
+        float rt = evalTrialReward(a, yawRaw, pitchRaw, cmdThr);
+        errY = clamp((abs(actual_dY) > 0.03 ? (ry - r0) / actual_dY : 0.0) * 0.90, -1.8, 1.8);
+        errP = clamp((abs(actual_dP) > 0.03 ? (rp - r0) / actual_dP : 0.0) * 0.95, -1.8, 1.8);
+        errT = clamp((abs(actual_dT) > 0.03 ? (rt - r0) / actual_dT : 0.0) * 1.15, -1.8, 1.8);
+        td   = clamp((abs(errY) + abs(errP) + abs(errT)) / 3.0, 0.0, 2.0);
+    }
+
+    float r = -0.02;
+    float sdf = sampleWorldSdf(np);
+    float prox = smoothstep(1.30, 0.50, sdf);
+    r -= 0.45 * prox;
+
+    if (sdf < 0.50) {
+        a.wall_cols += 1u;
+        r -= 1.25;
+        vec3 grad = sdfGrad3D(np);
+        np += grad * (0.72 - sdf);
+        np = clamp(np, vec3(-7.0, -7.0, -4.0), vec3(7.0, 7.0, 4.0));
+        nyaw  += ((randSym(rng) >= 0.0) ? 0.50 : -0.50);
+        npitch = clamp(npitch * 0.5, -0.8, 0.8);
+        sdf = sampleWorldSdf(np);
+    }
+
+    a.pos_yaw = vec4(np, nyaw);
+    a.att_vel.x = npitch;
+    a.att_vel.y = nv;
+    a.min_sdf_accum += max(sdf, 0.0);
+
+    // Prey dynamics inside [-5.2 .. +5.2]^2 x [-3.4 .. +3.4]
+    vec3  awayP   = a.prey_pos.xyz - a.pos_yaw.xyz;
+    float distP   = max(length(awayP), 1e-4);
+    float preySpd = (pc.stage == 0u) ? 0.07 : ((pc.stage == 1u) ? 0.11 : 0.14);
+    float swirl   = a.prey_pos.w + 0.07;
+    vec3  evade   = normalize(awayP / distP + 0.35 * vec3(cos(swirl), sin(swirl), 0.5 * sin(swirl * 1.3)));
+    vec3  nPrey   = a.prey_pos.xyz + evade * preySpd;
+    if (sampleWorldSdf(nPrey) < 0.65 || abs(nPrey.x) > 5.2 || abs(nPrey.y) > 5.2 || abs(nPrey.z) > 3.4) {
+        nPrey = a.prey_pos.xyz + normalize(-a.prey_pos.xyz + vec3(0.1, -0.1, 0.05)) * preySpd;
+    }
+    a.prey_pos = vec4(clamp(nPrey, vec3(-5.2, -5.2, -3.4), vec3(5.2, 5.2, 3.4)), swirl);
+
+    float newDistP = length(a.prey_pos.xyz - a.pos_yaw.xyz);
+    r += clamp((a.att_vel.z - newDistP) * 0.85, -0.25, 0.55);
+    a.att_vel.z = newDistP;
+
+    if (newDistP < 1.35) {
+        a.captures += 1u;
+        r += 20.0;
+        a.prey_pos.xyz = spawnSafePrey(rng, a.pos_yaw.xyz, 4.5, 6.5);
+        a.att_vel.z    = length(a.prey_pos.xyz - a.pos_yaw.xyz);
+    }
+
+    // Hunter dynamics (Stage >= 1)
+    if (a.hunter_pos.w > 0.5) {
+        vec3  toAgent = a.pos_yaw.xyz - a.hunter_pos.xyz;
+        float distH   = max(length(toAgent), 1e-4);
+        float huntSpd = (pc.stage >= 2u) ? 0.16 : 0.12;
+        vec3  nHunt   = a.hunter_pos.xyz + (toAgent / distH) * huntSpd;
+        if (sampleWorldSdf(nHunt) >= 0.35) a.hunter_pos.xyz = nHunt;
+
+        float newDistH = length(a.pos_yaw.xyz - a.hunter_pos.xyz);
+        if (newDistH < 2.2) {
+            float danger = (2.2 - newDistH) / 2.2;
+            r -= 0.15 * danger * danger;
+        }
+        if (newDistH < 1.05) {
+            a.caught_count += 1u;
+            r -= 12.0;
+            a.hunter_pos.xyz = spawnSafeHunter(rng, a.pos_yaw.xyz, 6.0);
+        }
+    }
+
+    a.reward_accum += r;
+    a.step_in_ep   += 1u;
+    Ch[aid] = a;
+    writeBus(aid, a, r, errY, errP, errT, td);
+}

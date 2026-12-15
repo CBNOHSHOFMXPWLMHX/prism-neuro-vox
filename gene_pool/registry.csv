@@ -1,0 +1,7 @@
+name,role,epoch_born,viability,status,maze3d_goals,loophole_goals,cunning,hybrids
+Mother,Matriarch,0,70,ALIVE,9G,0G,0.0,0
+Male_E1,Thinker,1,25,ALIVE,0G,0G,60.0,72
+Weak_Mutant,Baseline,2,0,EXTINCT,0G,0G,0.0,0
+Child_E1,Gen1_Heir,1,60,ALIVE,9G,0G,0.0,144
+Trickster_E2,Trickster,1,100,ALIVE,9G,28G,1680.0,167
+Child_E2,Gen2_Heir,2,100,ALIVE,9G,144G,8040.0,167

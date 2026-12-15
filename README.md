@@ -7,7 +7,7 @@
 
 > Growing 14–18 KB living 3D brains from 10–18 bare I/O seeds directly inside GDDR3 on a **2015 AMD Radeon R7 M360 (384 cores, 3.3 GB Host RAM)** — solving 3-Bit Parity, recovering from 35% focal strokes, flying 6-DoF through moving 3D asteroids, and raytracing itself in **1080p at 46–100 FPS** with zero external libraries.
 
-![Live Split-Screen 1080p Showcase](logs/pictures/v33_cinema_s101_split_f085.png)
+![Live Split-Screen 1080p Showcase](logs/media/v33_cinema_s101_split_f085.png)
 *Left: GPU-raytraced 6-DoF drone dodging dynamic 3D asteroids with 7 live lidar beams (`v3.3`). Right: The exact 278-cluster 64B ternary cortex controlling it in real time (`21.52 ms/frame` / `46.5 FPS` @ 1920×1080 on R7 M360).*
 
 ---
@@ -102,9 +102,9 @@ Starting from **10 bare I/O clusters** (`6` inputs on `X=4`, `4` outputs on `X=9
 
 | Healthy `8/8` (`300` clusters) | Focal 35% Crater (`198` clusters, `4/8`) | Healed `8/8` (`233` clusters, `86.3%` refill) |
 |---|---|---|
-| ![Healthy Brain](logs/pictures/v11_surgery_s101_1_healthy.png) | ![Crater Brain](logs/pictures/v11_surgery_s101_2_crater.png) | ![Healed Brain](logs/pictures/v11_surgery_s101_3_healed.png) |
+| ![Healthy Brain](logs/media/v11_surgery_s101_1_healthy.png) | ![Crater Brain](logs/media/v11_surgery_s101_2_crater.png) | ![Healed Brain](logs/media/v11_surgery_s101_3_healed.png) |
 
-*(36-frame 360° 1080p orbit rendered in `365.39 ms` total GPU time / `98.5 FPS`: [`logs/pictures/brain_v11_orbit.mp4`](logs/pictures/brain_v11_orbit.mp4))*
+*(36-frame 360° 1080p orbit rendered in `365.39 ms` total GPU time / `98.5 FPS`: [`logs/media/brain_v11_orbit.mp4`](logs/media/brain_v11_orbit.mp4))*
 
 ---
 
@@ -123,8 +123,8 @@ Transitioning from boolean logic to closed-loop embodied RL (`0` teacher labels)
 
 | Healthy Cruise (`130` cl, `4G/14C`) | Post-Stroke Hemineglect (`88` cl, `0G/55C`) | Healed Slalom (`238` cl, `13G/53C`) |
 |---|---|---|
-| ![Healthy Arena](logs/pictures/v23_surgery_s202_1_healthy_arena.png) | ![Stroke Arena](logs/pictures/v23_surgery_s202_2_crater_arena.png) | ![Healed Arena](logs/pictures/v23_surgery_s202_3_healed_arena.png) |
-| ![Healthy 2D Brain](logs/pictures/v23_surgery_s202_1_healthy_brain.png) | ![Stroke 2D Brain](logs/pictures/v23_surgery_s202_2_crater_brain.png) | ![Healed 2D Brain](logs/pictures/v23_surgery_s202_3_healed_brain.png) |
+| ![Healthy Arena](logs/media/v23_surgery_s202_1_healthy_arena.png) | ![Stroke Arena](logs/media/v23_surgery_s202_2_crater_arena.png) | ![Healed Arena](logs/media/v23_surgery_s202_3_healed_arena.png) |
+| ![Healthy 2D Brain](logs/media/v23_surgery_s202_1_healthy_brain.png) | ![Stroke 2D Brain](logs/media/v23_surgery_s202_2_crater_brain.png) | ![Healed 2D Brain](logs/media/v23_surgery_s202_3_healed_brain.png) |
 
 ---
 
@@ -145,13 +145,13 @@ Scaling to a full `20×20×11` 3D volume with **3 vertical spires, 2 aerial hori
 
 | 3D Flight Before (Flat 2D Rails) | 3D Post-Stroke Vertical Corkscrews | 3D Healed Flight (`88%` Core Refill) |
 |---|---|---|
-| ![3D Before](logs/pictures/v32_surgery3d_s101_0_before_flight3d.png) | ![3D Crater](logs/pictures/v32_surgery3d_s101_2_crater_flight3d.png) | ![3D Healed](logs/pictures/v32_surgery3d_s101_3_healed_flight3d.png) |
+| ![3D Before](logs/media/v32_surgery3d_s101_0_before_flight3d.png) | ![3D Crater](logs/media/v32_surgery3d_s101_2_crater_flight3d.png) | ![3D Healed](logs/media/v32_surgery3d_s101_3_healed_flight3d.png) |
 
 | Live 1080p Split-Screen (`f170`) | 12-Sensor 6-DoF 3D Cortex (`11.08 ms`) | Triple-Panel 3D Flight Map (`v3.3`) |
 |---|---|---|
-| ![Split f170](logs/pictures/v33_cinema_s101_split_f170.png) | ![3D Brain v33](logs/pictures/v33_cinema_s101_1_trained_brain.png) | ![3D Map v33](logs/pictures/v33_cinema_s101_1_trained_flight3d.png) |
+| ![Split f170](logs/media/v33_cinema_s101_split_f170.png) | ![3D Brain v33](logs/media/v33_cinema_s101_1_trained_brain.png) | ![3D Map v33](logs/media/v33_cinema_s101_1_trained_flight3d.png) |
 
-🎥 **Full 1080p Live Split-Screen Video (`46.5 FPS` GPU raytrace, zero temp PNGs):** [`logs/pictures/prism_v33_live_split_s101_1080p.mp4`](logs/pictures/prism_v33_live_split_s101_1080p.mp4)
+🎥 **Full 1080p Live Split-Screen Video (`46.5 FPS` GPU raytrace, zero temp PNGs):** [`logs/media/prism_v33_live_split_s101_1080p.mp4`](logs/media/prism_v33_live_split_s101_1080p.mp4)
 
 ---
 
@@ -169,13 +169,13 @@ make clean && make all
 
 ### Run 6-DoF 3D Dynamic Flight + Live 1080p Split-Screen MP4 (`v3.3`)
 ```bash
-mkdir -p logs/pictures
+mkdir -p logs/media
 
 # Flawless zero-hit showcase (seed 303) + 256-frame 1080p split-screen MP4
 RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
   ./build/prism-neuro-vox --steps 10240 --max 320 --seed 303 --quiet-csv --verify \
-  --render-prefix logs/pictures/v33_cinema_s303 \
-  --video-frames 256 --video-mp4 logs/pictures/prism_v33_live_split_s303_1080p.mp4
+  --render-prefix logs/media/v33_cinema_s303 \
+  --video-frames 256 --video-mp4 logs/media/prism_v33_live_split_s303_1080p.mp4
 ```
 
 ### Run 3D Mid-Flight 35% Focal Surgery
@@ -183,7 +183,7 @@ RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
 RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
   ./build/prism-neuro-vox --steps 10240 --rec-steps 6144 --max 320 --seed 101 \
   --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
-  --render-prefix logs/pictures/v33_surgery3d_s101
+  --render-prefix logs/media/v33_surgery3d_s101
 ```
 
 ### CLI Flags Reference
@@ -213,7 +213,7 @@ RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
 │   ├── agent_env.comp           # 6-DoF 3D dynamic SDF world, 7-ray 360° lidar, 3-axis SPSA
 │   └── neuro_render_lds.comp    # Dual-mode 1080p tiled LDS raytracer (Brain & Live Split-Screen)
 ├── src/main_deploy.c            # Bare-metal Vulkan host, zero-dep PNG writer, trajectory forensics
-├── logs/pictures/               # Verified 1080p PNG triptychs & MP4 videos
+├── logs/media/               # Verified 1080p PNG triptychs & MP4 videos
 └── Makefile                     # Zero-dependency C11 + SPIR-V build
 ```
 

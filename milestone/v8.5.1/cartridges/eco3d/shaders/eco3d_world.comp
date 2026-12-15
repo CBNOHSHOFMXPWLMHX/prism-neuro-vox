@@ -1,0 +1,95 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 2) in;
+
+#include "prism_io_bus.glsl"
+
+struct EcoAgentMeta {
+    float energy, health, fatigue, warmth;
+    float age_epochs, epistemic_rank, fertility, self_pred_ema;
+    uint  bio_sex, generation, mode_state, alive;
+    uint  food_eaten, food_shared, mates_count, deliberate_ticks;
+    uint  mate_cooldown, shelter_ticks, explore_ticks, carrying_raw;
+    uint  built_cooked, lineage_hash, parent_xx, parent_xy;
+    uint  memorial_timer, sleep_ticks, startle_wakes, pad0;
+};
+
+struct EcoResource {
+    float x, y, z, radius;
+    float biomass, max_biomass, regen_rate;
+    uint  flags;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BufEcoAgents { EcoAgentMeta EAgents[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufEcoRes    { EcoResource  ERes[];    };
+
+layout(push_constant) uniform Push {
+    uint  era, phys_step, world_seed, pad0;
+    float night_phase; /* 0.0 = warm day, 1.0 = freezing night */
+    float pad1, pad2, pad3;
+} pc;
+
+void main() {
+    uvec3 c = gl_GlobalInvocationID;
+    if (c.x >= 32u || c.y >= 32u || c.z >= 16u) return;
+
+    vec3 p = vec3(
+        -10.0 + (float(c.x) + 0.5) * (20.0 / 32.0),
+        -10.0 + (float(c.y) + 0.5) * (20.0 / 32.0),
+         -5.5 + (float(c.z) + 0.5) * (11.0 / 16.0)
+    );
+
+    // Gentle natural arena with 4 smooth stone pillars
+    float boxD = min(min(9.6 - abs(p.x), 9.6 - abs(p.y)), 5.0 - abs(p.z));
+    float pilD = 9.0;
+    vec2 pxy[4] = vec2[4](vec2(-4.5, -4.5), vec2(4.5, -4.5), vec2(-4.5, 4.5), vec2(4.5, 4.5));
+    for (int i = 0; i < 4; ++i) {
+        pilD = min(pilD, length(p.xy - pxy[i]) - 1.15);
+    }
+    float sdf = min(boxD, pilD);
+
+    // 64 resources: food (1,2), hearths (3), built shelter walls (4)
+    float food_scent = 0.0, food_dens = 0.0, hearth_heat = 0.0;
+    for (uint r = 0u; r < 64u; ++r) {
+        EcoResource er = ERes[r];
+        if (er.flags == 0u) continue;
+        vec3  rp = vec3(er.x, er.y, er.z);
+        float d  = length(p - rp);
+        if (er.flags == 4u) {
+            sdf = min(sdf, d - er.radius);
+            if (d < er.radius + 1.6) hearth_heat = max(hearth_heat, 0.55);
+        } else if (er.flags == 3u) {
+            hearth_heat = max(hearth_heat, 1.35 * exp(-0.32 * d));
+        } else if (er.biomass > 0.02) {
+            food_scent = max(food_scent, er.biomass * exp(-0.42 * d) * 1.45);
+            if (d < er.radius + 1.2) food_dens = max(food_dens, er.biomass);
+        }
+    }
+
+    float sage_beacon = 0.0, sex_phero = 0.0, soc_field = 0.0;
+    for (uint a = 0u; a < 16u; ++a) {
+        EcoAgentMeta ea = EAgents[a];
+        float d = length(p - Body[a].pos_yaw.xyz);
+        if (d > 8.0) continue;
+        if (ea.alive == 0u) {
+            // Last Will / Memorial pulse (48 ticks after death!)
+            if (ea.memorial_timer > 0u) {
+                sage_beacon = max(sage_beacon, 1.40 * exp(-0.35 * d) * (float(ea.memorial_timer) / 48.0));
+            }
+            continue;
+        }
+        soc_field = max(soc_field, exp(-0.55 * d) * clamp(ea.energy, 0.0, 1.0));
+        if (ea.epistemic_rank > 0.45) {
+            float decay_k = (ea.epistemic_rank > 0.65) ? 0.22 : 0.38;
+            sage_beacon = max(sage_beacon, exp(-decay_k * d) * ea.epistemic_rank);
+        }
+        if (ea.energy > 0.65 && ea.fertility > 0.30 && ea.mate_cooldown == 0u) {
+            sex_phero += ((ea.bio_sex == 0u) ? 1.0 : -1.0) * exp(-0.48 * d) * ea.fertility;
+        }
+    }
+
+    uint  widx           = c.x + (c.y << 5u) + (c.z << 10u);
+    float shelter_warmth = (sdf < 1.25) ? 0.65 : 0.0;
+    float thermal_env    = clamp(soc_field + max(shelter_warmth, hearth_heat) - 0.85 * pc.night_phase, -1.0, 1.0);
+    WorldPack[widx]      = packHalf2x16(vec2(clamp(sdf, -4.0, 8.0), clamp(food_scent, -1.0, 2.0)));
+    WorldAttr[widx]      = packUnorm4x8(clamp(vec4(food_dens, max(sage_beacon, hearth_heat * 0.7), sex_phero, thermal_env) * 0.5 + 0.5, 0.0, 1.0));
+}

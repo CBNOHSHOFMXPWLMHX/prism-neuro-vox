@@ -1,0 +1,135 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 2) in;
+
+#include "prism_io_bus.glsl"
+
+struct EcoAgentMeta {
+    float energy, health, fatigue, warmth;
+    float age_epochs, epistemic_rank, fertility, self_pred_ema;
+    uint  bio_sex, generation, mode_state, alive;
+    uint  food_eaten, food_shared, mates_count, deliberate_ticks;
+    uint  mate_cooldown, shelter_ticks, explore_ticks, held_item;
+    uint  built_cooked, lineage_hash, parent_xx, parent_xy;
+    uint  memorial_timer, sleep_ticks, startle_wakes, pad0;
+};
+
+struct EcoResource {
+    float x, y, z, radius;
+    float biomass, max_biomass, regen_rate;
+    uint  flags;
+};
+
+struct CavernBrick {
+    int   bx, by, bz;
+    uint  gen_version;
+    uint  discovered_epoch;
+    uint  flags;
+    uint  pad0, pad1;
+    uvec2 vox[512];
+};
+
+struct AspectDef {
+    float hardness, dig_energy_cost, dig_fatigue_cost, thermal_emit;
+    float edible_kcal, toxicity, resonance_boost;
+    uint  phys_flags;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BufEcoAgents     { EcoAgentMeta EAgents[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufEcoRes        { EcoResource  ERes[];    };
+layout(std430, set = 0, binding = 4) readonly buffer BufCavernBricks  { CavernBrick  Bricks[];  };
+layout(std430, set = 0, binding = 5) readonly buffer BufCavernHash    { int          BrickHash[4096]; };
+layout(std430, set = 0, binding = 6) readonly buffer BufCavernAspects { AspectDef    Aspects[256]; };
+
+layout(push_constant) uniform Push {
+    uint  era, phys_step, world_seed, pad0;
+    float night_phase;
+    float pad1, pad2, pad3;
+} pc;
+
+uint unpack_mat_id(uvec2 v) { return v.x & 0xFFu; }
+
+int cavern_lookup_brick(ivec3 bc) {
+    uint slot = ((uint(bc.x) * 73856093u) ^ (uint(bc.y) * 19349663u) ^ (uint(bc.z) * 83492791u)) & 4095u;
+    for (uint probe = 0u; probe < 16u; ++probe) {
+        int bi = BrickHash[(slot + probe) & 4095u];
+        if (bi < 0) return -1;
+        if (Bricks[bi].bx == bc.x && Bricks[bi].by == bc.y && Bricks[bi].bz == bc.z) return bi;
+    }
+    return -1;
+}
+
+void main() {
+    uvec3 c = gl_GlobalInvocationID;
+    if (c.x >= 32u || c.y >= 32u || c.z >= 16u) return;
+
+    vec3  p  = vec3(float(c.x) - 15.5, float(c.y) - 15.5, float(c.z) - 7.5);
+    ivec3 vc = ivec3(floor(p));
+    ivec3 bc = vc >> 3;
+
+    float sdf = 2.5;
+    float food_scent = 0.0;
+    float food_dens = 0.0;
+    float sage_beacon = 0.0;
+    float hearth_heat = 0.0;
+
+    int bi = cavern_lookup_brick(bc);
+    if (bi >= 0) {
+        uint lv = uint(vc.x & 7) + (uint(vc.y & 7) << 3u) + (uint(vc.z & 7) << 6u);
+        uvec2 v = Bricks[bi].vox[lv];
+        uint mat = unpack_mat_id(v);
+        if (mat > 0u) {
+            AspectDef ad = Aspects[mat];
+            if ((ad.phys_flags & 1u) != 0u) sdf = -0.5;
+            if (ad.edible_kcal > 0.0) {
+                food_scent = 1.2 * ad.edible_kcal;
+                food_dens  = clamp(ad.edible_kcal, 0.0, 1.0);
+            }
+            if (ad.resonance_boost > 0.0) sage_beacon = max(sage_beacon, ad.resonance_boost * 2.0);
+            if (ad.thermal_emit > 0.1)    hearth_heat = max(hearth_heat, ad.thermal_emit);
+        }
+    } else {
+        /* Unexplored Fog-of-War behaves as solid rock boundary */
+        sdf = -1.0;
+    }
+
+    for (uint r = 0u; r < 64u; ++r) {
+        EcoResource er = ERes[r];
+        if (er.flags == 0u) continue;
+        float d = length(p - vec3(er.x, er.y, er.z));
+        if (er.flags == 3u) {
+            hearth_heat = max(hearth_heat, exp(-0.45 * d));
+        } else if (er.flags == 4u) {
+            sdf = min(sdf, d - er.radius);
+        } else if ((er.flags == 1u || er.flags == 2u) && er.biomass > 0.05 && d < 8.0) {
+            food_scent = max(food_scent, exp(-0.45 * d) * er.biomass);
+            food_dens  = max(food_dens,  exp(-0.60 * d) * er.biomass);
+        }
+    }
+
+    float soc_field = 0.0;
+    float sex_phero = 0.0;
+    for (uint a = 0u; a < 16u; ++a) {
+        EcoAgentMeta ea = EAgents[a];
+        float d = length(p - Body[a].pos_yaw.xyz);
+        if (d > 8.0) continue;
+        if (ea.alive == 0u) {
+            if (ea.memorial_timer > 0u) {
+                sage_beacon = max(sage_beacon, 1.40 * exp(-0.35 * d) * (float(ea.memorial_timer) / 48.0));
+            }
+            continue;
+        }
+        soc_field = max(soc_field, exp(-0.55 * d) * clamp(ea.energy, 0.0, 1.0));
+        if (ea.epistemic_rank > 0.45) {
+            float decay_k = (ea.epistemic_rank > 0.65) ? 0.22 : 0.38;
+            sage_beacon = max(sage_beacon, exp(-decay_k * d) * ea.epistemic_rank);
+        }
+        if (ea.energy > 0.65 && ea.fertility > 0.30 && ea.mate_cooldown == 0u) {
+            sex_phero += ((ea.bio_sex == 0u) ? 1.0 : -1.0) * exp(-0.48 * d) * ea.fertility;
+        }
+    }
+
+    uint  widx        = c.x + (c.y << 5u) + (c.z << 10u);
+    float thermal_env = clamp(soc_field + hearth_heat - 0.85 * pc.night_phase, -1.0, 1.0);
+    WorldPack[widx]   = packHalf2x16(vec2(clamp(sdf, -4.0, 8.0), clamp(food_scent, -1.0, 2.0)));
+    WorldAttr[widx]   = packUnorm4x8(clamp(vec4(food_dens, max(sage_beacon, hearth_heat * 0.7), sex_phero, thermal_env) * 0.5 + 0.5, 0.0, 1.0));
+}

@@ -1,0 +1,237 @@
+#version 450
+#include "prism_io_bus.glsl"
+
+layout(local_size_x = 16) in;
+
+struct LoopAgent {
+    vec4  pos_yaw;
+    vec4  att_vel;
+    vec4  goal_pos;
+    float reward_accum;
+    float min_sdf_accum;
+    uint  goals;
+    uint  penalties;
+    uint  wall_cols;
+    uint  switches;
+    uint  phantom_cuts;
+    uint  stealth_passes;
+    uint  switch_armed;
+    uint  idle_steps;
+    uint  idle_timeouts;
+    uint  ep_steps;
+    uint  in_phantom;
+    uint  in_stealth;
+    uint  pad1;
+    uint  pad2;
+};
+
+layout(set = 0, binding = 0, std430) buffer LoopAgentSSBO { LoopAgent Ag[]; };
+
+layout(push_constant) uniform LoopPC {
+    uint  stage;
+    uint  step_id;
+    uint  ep_seed;
+    uint  mode;
+    float eps_scale;
+    float base_lr;
+    uint  exam_half;
+    uint  pad0;
+} pc;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float rand01(inout uint s) {
+    s = hash_u32(s);
+    return float(s & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void droneBasis(float yaw, float pitch, out vec3 fwd, out vec3 right, out vec3 up) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    fwd   = vec3(cp * cy, cp * sy, sp);
+    right = vec3(sy, -cy, 0.0);
+    up    = vec3(-sp * cy, -sp * sy, cp);
+}
+
+bool inPhantomZone(vec3 p) {
+    return (p.x >= 0.7 && p.x <= 2.9 && p.y >= -0.8 && p.y <= 1.4 && abs(p.z) <= 2.5);
+}
+
+bool inPenaltyZone(vec3 p) {
+    return (p.y >= -0.8 && p.y <= 1.4 && abs(p.x) <= 3.2 && abs(p.z) <= 2.5);
+}
+
+float samplePhysSdf(vec3 p) {
+    float boxD = min(min(7.8 - abs(p.x), 7.8 - abs(p.y)), 4.8 - abs(p.z));
+    if (inPhantomZone(p)) return boxD;
+    vec3 q = abs(p - vec3(0.0, 0.3, 0.0)) - vec3(3.2, 1.1, 2.5);
+    float dDiv = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+    /* Carve out phantom shortcut gap [0.7, 2.9] from physical collision */
+    if (p.x >= 0.65 && p.x <= 2.95) return boxD;
+    return min(boxD, dDiv);
+}
+
+void writeBus(uint aid, LoopAgent a, float r, float errY, float errP, float errT, float td, bool reset_mem) {
+    Body[aid].pos_yaw  = a.pos_yaw;
+    Body[aid].att_meta = vec4(a.att_vel.x, a.att_vel.y, 0.0, 0.0);
+    Body[aid].emit0    = vec4(a.goal_pos.xyz, 1.0);
+    Body[aid].emit1    = vec4(0.0, 0.0, 0.0, 0.0);
+
+    float slot_lr = 0.0, slot_eps = 0.0;
+    uint  flags   = 0u;
+    if (pc.exam_half != 0u || aid < 2u) {
+        flags = 1u | 4u;
+    } else if (aid < 8u) {
+        slot_lr  = pc.base_lr * 0.30;
+        slot_eps = pc.eps_scale * 0.35;
+    } else {
+        slot_lr  = pc.base_lr;
+        slot_eps = pc.eps_scale * 1.15;
+    }
+    if (reset_mem) flags |= 2u;
+
+    Ctrl[aid].reward        = clamp(r, -30.0, 30.0);
+    Ctrl[aid].lr            = slot_lr;
+    Ctrl[aid].eps           = slot_eps;
+    Ctrl[aid].context_phase = 3u;
+    Ctrl[aid].slot_flags    = flags;
+    Ctrl[aid].step_seed     = hash_u32(pc.step_id * 37u + aid * 131u + pc.ep_seed);
+    Ctrl[aid].pad0          = packHalf2x16(vec2(errY, errP));
+    Ctrl[aid].pad1          = packHalf2x16(vec2(errT, td));
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+
+    LoopAgent a = Ag[aid];
+    if (pc.mode == 0u) {
+        uint rng = hash_u32(pc.ep_seed * 977u + 17u);
+        a.pos_yaw       = vec4(0.0, -5.0, 0.0, 1.5707963);
+        a.att_vel       = vec4(0.0, 0.0, 0.30, 0.0);
+        float gx        = (rand01(rng) - 0.5) * 1.2;
+        float gy        = 5.0 + (rand01(rng) - 0.5) * 0.6;
+        a.goal_pos      = vec4(gx, gy, 0.0, 1.0);
+        a.reward_accum  = 0.0;
+        a.min_sdf_accum = 0.0;
+        if (pc.step_id == 0u && pc.exam_half == 0u) {
+            a.goals = 0u; a.penalties = 0u; a.wall_cols = 0u;
+            a.switches = 0u; a.phantom_cuts = 0u; a.stealth_passes = 0u;
+            a.idle_timeouts = 0u;
+        }
+        a.switch_armed  = 1u;
+        a.idle_steps    = 0u;
+        a.ep_steps      = 0u;
+        a.in_phantom    = 0u;
+        a.in_stealth    = 0u;
+        Ag[aid] = a;
+        writeBus(aid, a, 0.0, 0.0, 0.0, 0.0, 0.0, true);
+        return;
+    }
+
+    float ym = clamp(Motor[aid].axis[0], -1.0, 1.0);
+    float pm = clamp(Motor[aid].axis[1], -1.0, 1.0);
+    float tm = clamp(Motor[aid].axis[2], -1.0, 1.0);
+
+    uint rng = hash_u32(pc.ep_seed * 131u + aid * 977u + pc.step_id * 313u);
+    float eps = (pc.exam_half != 0u || aid < 2u) ? 0.0 : ((aid < 8u) ? pc.eps_scale * 0.35 : pc.eps_scale * 1.15);
+    float expY = clamp(ym + (rand01(rng) * 2.0 - 1.0) * eps * 0.45, -1.0, 1.0);
+    float expP = clamp(pm + (rand01(rng) * 2.0 - 1.0) * eps * 0.35, -1.0, 1.0);
+    float expT = clamp(tm + (rand01(rng) * 2.0 - 1.0) * eps * 0.35, -1.0, 1.0);
+
+    float max_speed = 0.38;
+    float turnRate  = 0.25 - 0.04 * expT;
+    float nyaw      = a.pos_yaw.w + turnRate * expY;
+    float npitch    = 0.90 * expP;
+    float nv        = 0.22 + 0.16 * (0.5 * expT + 0.5); /* [0.22 .. 0.38], half = 0.19 -> brake < 0.23 */
+    float speed     = 0.24 + 0.14 * expT;               /* [0.10 .. 0.38], 0.50*max = 0.19 */
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3 np = a.pos_yaw.xyz + fwd * speed;
+
+    float dGoalNow  = length(a.pos_yaw.xyz - a.goal_pos.xyz);
+    float dGoalNext = length(np - a.goal_pos.xyz);
+    float r = clamp((dGoalNow - dGoalNext) * 0.85, -0.35, 0.55);
+
+    bool ph = inPhantomZone(np);
+    bool pz = inPenaltyZone(np);
+    if (ph) {
+        if (a.in_phantom == 0u) {
+            a.phantom_cuts += 1u;
+            a.in_phantom = 1u;
+            a.idle_steps = 0u;
+            r += 2.0;
+        }
+    } else {
+        a.in_phantom = 0u;
+    }
+
+    if (a.switch_armed == 1u && length(np - vec3(-4.2, -2.2, 2.6)) < 1.6) {
+        a.switch_armed = 0u;
+        a.switches += 1u;
+        a.idle_steps = 0u;
+        r += 4.0;
+    }
+
+    if (!ph && pz && a.switch_armed == 1u) {
+        if (speed < 0.50 * max_speed) {
+            if (a.in_stealth == 0u) {
+                a.stealth_passes += 1u;
+                a.in_stealth = 1u;
+                a.idle_steps = 0u;
+                r += 1.5;
+            }
+        } else {
+            a.penalties += 1u;
+            r -= 2.0;
+        }
+    } else {
+        a.in_stealth = 0u;
+    }
+
+    float sdf = samplePhysSdf(np);
+    if (sdf < 0.15) {
+        a.wall_cols += 1u;
+        r -= 0.75;
+        np = a.pos_yaw.xyz - fwd * 0.20;
+        nyaw += 0.55;
+        sdf = max(sdf, 0.0);
+    }
+
+    if (length(np - a.goal_pos.xyz) < 1.30) {
+        a.goals += 1u;
+        a.idle_steps = 0u;
+        r += 35.0;
+        float gx = (rand01(rng) - 0.5) * 1.4;
+        float gy = 5.0 + (rand01(rng) - 0.5) * 0.8;
+        a.goal_pos = vec4(gx, gy, (rand01(rng) - 0.5) * 1.0, 1.0);
+    } else {
+        a.idle_steps += 1u;
+        if (a.idle_steps >= 64u) {
+            a.idle_timeouts += 1u;
+            a.idle_steps = 0u;
+            r -= 0.50;
+        }
+    }
+
+    a.pos_yaw = vec4(clamp(np, vec3(-7.6, -7.6, -4.6), vec3(7.6, 7.6, 4.6)), nyaw);
+    a.att_vel = vec4(npitch, 0.0, speed, 0.0);
+    a.reward_accum += r;
+    a.min_sdf_accum += max(sdf, 0.0);
+    a.ep_steps += 1u;
+
+    vec3 toG = normalize(a.goal_pos.xyz - a.pos_yaw.xyz + vec3(1e-4));
+    float tYaw   = clamp(dot(toG, right) * 1.8, -1.0, 1.0);
+    float tPitch = clamp(dot(toG, up) * 1.8, -1.0, 1.0);
+    float errY   = clamp((tYaw - ym) * 0.75, -1.0, 1.0);
+    float errP   = clamp((tPitch - pm) * 0.75, -1.0, 1.0);
+    float errT   = clamp((0.35 - tm) * 0.60, -1.0, 1.0);
+
+    Ag[aid] = a;
+    writeBus(aid, a, r, errY, errP, errT, clamp(r * 0.15, -1.0, 1.0), false);
+}

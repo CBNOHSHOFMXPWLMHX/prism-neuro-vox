@@ -1,0 +1,64 @@
+=== SEED 101 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=3 | Collisions=162 | AvgReward=-0.808 | AvgClearance=1.24
+[BEFORE TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols=32 | Path= 59.5 | BoxArea=255.5 | Turn=81.0 rad | CenterSlalom=14 | -> WALL_GRINDER
+  ep1: Goals= 0 | Cols=67 | Path= 53.8 | BoxArea=321.6 | Turn=155.2 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep2: Goals= 1 | Cols=33 | Path= 58.7 | BoxArea=286.7 | Turn=73.0 rad | CenterSlalom=22 | -> WALL_GRINDER
+  ep3: Goals= 1 | Cols=30 | Path= 59.0 | BoxArea=322.1 | Turn=84.9 rad | CenterSlalom= 0 | -> WALL_GRINDER
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=13 | Collisions=63 | AvgReward=+0.332 | AvgClearance=1.24
+[AFTER TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 3 | Cols=17 | Path= 96.4 | BoxArea=209.3 | Turn=53.1 rad | CenterSlalom=30 | -> WALL_GRINDER
+  ep1: Goals= 4 | Cols=10 | Path= 96.4 | BoxArea=287.1 | Turn=43.9 rad | CenterSlalom=16 | -> DRIFTER
+  ep2: Goals= 2 | Cols=19 | Path= 95.7 | BoxArea=230.4 | Turn=47.2 rad | CenterSlalom=21 | -> WALL_GRINDER
+  ep3: Goals= 4 | Cols=17 | Path= 96.1 | BoxArea=235.7 | Turn=43.8 rad | CenterSlalom=13 | -> WALL_GRINDER
+[TOPOLOGY] Layers X4..X9: [6 | 35, 46, 66, 65 | 4] | Axons(to_in=133, internal=233) | RelayBias(0:56, +:12, mid:63, deep:81)
+[VERIFY] Active=222 (stats=222) | LongAxons=366 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=101 | Base(G=3,C=162,R=-0.808) -> Trained(G=13,C=63,R=+0.332,Clr=1.24) | Active=222 | GPU=3695.7 ms (0.451 ms/pstep)
+=== SEED 202 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=2 | Collisions=132 | AvgReward=-0.739 | AvgClearance=1.30
+[BEFORE TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=28 | Path= 59.8 | BoxArea=322.5 | Turn=69.3 rad | CenterSlalom=12 | -> WALL_GRINDER
+  ep1: Goals= 2 | Cols=35 | Path= 59.5 | BoxArea=361.3 | Turn=74.0 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep2: Goals= 0 | Cols=45 | Path= 57.3 | BoxArea=222.1 | Turn=99.6 rad | CenterSlalom=16 | -> WALL_GRINDER
+  ep3: Goals= 0 | Cols=24 | Path= 59.8 | BoxArea=360.7 | Turn=69.2 rad | CenterSlalom= 0 | -> WALL_GRINDER
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=20 | Collisions=13 | AvgReward=+0.937 | AvgClearance=1.47
+[AFTER TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 4 | Cols= 7 | Path= 92.3 | BoxArea=210.3 | Turn=42.2 rad | CenterSlalom=61 | -> DRIFTER
+  ep1: Goals= 5 | Cols= 2 | Path= 92.3 | BoxArea=223.2 | Turn=40.4 rad | CenterSlalom=41 | -> SLALOM_NAV
+  ep2: Goals= 5 | Cols= 1 | Path= 93.3 | BoxArea=235.2 | Turn=36.4 rad | CenterSlalom=17 | -> SLALOM_NAV
+  ep3: Goals= 6 | Cols= 3 | Path= 93.8 | BoxArea=243.8 | Turn=40.3 rad | CenterSlalom=15 | -> SLALOM_NAV
+[TOPOLOGY] Layers X4..X9: [6 | 41, 57, 78, 79 | 4] | Axons(to_in=155, internal=305) | RelayBias(0:73, +:25, mid:55, deep:102)
+[VERIFY] Active=265 (stats=265) | LongAxons=460 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=202 | Base(G=2,C=132,R=-0.739) -> Trained(G=20,C=13,R=+0.937,Clr=1.47) | Active=265 | GPU=3701.8 ms (0.452 ms/pstep)
+=== SEED 303 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=3 | Collisions=141 | AvgReward=-0.613 | AvgClearance=1.27
+[BEFORE TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=18 | Path= 60.3 | BoxArea=322.8 | Turn=52.9 rad | CenterSlalom=14 | -> WALL_GRINDER
+  ep1: Goals= 2 | Cols=16 | Path= 60.4 | BoxArea=359.9 | Turn=39.7 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep2: Goals= 1 | Cols=50 | Path= 56.8 | BoxArea=321.4 | Turn=101.5 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep3: Goals= 0 | Cols=57 | Path= 57.1 | BoxArea=321.8 | Turn=163.4 rad | CenterSlalom= 0 | -> WALL_GRINDER
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=20 | Collisions=38 | AvgReward=+0.685 | AvgClearance=1.42
+[AFTER TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 5 | Cols=16 | Path= 94.0 | BoxArea=268.7 | Turn=46.3 rad | CenterSlalom=31 | -> WALL_GRINDER
+  ep1: Goals= 5 | Cols=11 | Path= 94.7 | BoxArea=268.4 | Turn=39.8 rad | CenterSlalom=17 | -> DRIFTER
+  ep2: Goals= 5 | Cols= 4 | Path= 95.7 | BoxArea=194.3 | Turn=35.1 rad | CenterSlalom=19 | -> NAVIGATOR
+  ep3: Goals= 5 | Cols= 7 | Path= 95.0 | BoxArea=291.4 | Turn=39.5 rad | CenterSlalom=18 | -> DRIFTER
+[TOPOLOGY] Layers X4..X9: [6 | 40, 59, 74, 69 | 4] | Axons(to_in=157, internal=273) | RelayBias(0:64, +:28, mid:47, deep:103)
+[VERIFY] Active=252 (stats=252) | LongAxons=430 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=303 | Base(G=3,C=141,R=-0.613) -> Trained(G=20,C=38,R=+0.685,Clr=1.42) | Active=252 | GPU=3679.2 ms (0.449 ms/pstep)
+=== SEED 404 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=2 | Collisions=205 | AvgReward=-1.031 | AvgClearance=1.11
+[BEFORE TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=53 | Path= 56.8 | BoxArea=189.8 | Turn=119.9 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep1: Goals= 2 | Cols=46 | Path= 58.0 | BoxArea=350.3 | Turn=96.4 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep2: Goals= 0 | Cols=33 | Path= 58.3 | BoxArea=339.9 | Turn=76.8 rad | CenterSlalom= 0 | -> WALL_GRINDER
+  ep3: Goals= 0 | Cols=73 | Path= 57.0 | BoxArea=134.0 | Turn=213.1 rad | CenterSlalom= 0 | -> WALL_GRINDER
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=8 | Collisions=44 | AvgReward=+0.187 | AvgClearance=1.49
+[AFTER TRAJ AUDIT] Per-episode geometry forensics (256 phys steps/ep):
+  ep0: Goals= 3 | Cols=14 | Path= 93.3 | BoxArea=308.8 | Turn=41.4 rad | CenterSlalom=35 | -> WALL_GRINDER
+  ep1: Goals= 3 | Cols=21 | Path= 90.5 | BoxArea=308.5 | Turn=39.5 rad | CenterSlalom=13 | -> WALL_GRINDER
+  ep2: Goals= 0 | Cols= 2 | Path= 95.8 | BoxArea=227.1 | Turn=26.6 rad | CenterSlalom=34 | -> EXPLORER
+  ep3: Goals= 2 | Cols= 7 | Path= 95.5 | BoxArea=244.2 | Turn=29.0 rad | CenterSlalom=33 | -> DRIFTER
+[TOPOLOGY] Layers X4..X9: [6 | 29, 43, 58, 55 | 4] | Axons(to_in=117, internal=185) | RelayBias(0:40, +:3, mid:46, deep:96)
+[VERIFY] Active=195 (stats=195) | LongAxons=302 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=404 | Base(G=2,C=205,R=-1.031) -> Trained(G=8,C=44,R=+0.187,Clr=1.49) | Active=195 | GPU=3606.2 ms (0.440 ms/pstep)

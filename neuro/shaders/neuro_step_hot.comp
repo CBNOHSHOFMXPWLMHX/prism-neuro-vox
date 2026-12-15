@@ -1,0 +1,788 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+struct NeuroStats {
+    uint active_count, total_born, total_pruned, nan_count;
+    uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
+    uint eye_count, surprise_accum_q16, surprise_samples, eyes_born;
+};
+
+layout(std430, set = 0, binding = 0) readonly  buffer BufHotIn   { uint  HotIn[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufHotOut  { uint  HotOut[]; };
+layout(std430, set = 0, binding = 2) readonly  buffer BufCache   { uvec4 StepCache[]; };
+layout(std430, set = 0, binding = 3) coherent  buffer BufPool    { NeuroMetaCluster Pool[]; };
+layout(std430, set = 0, binding = 5) coherent  buffer BufStats   { NeuroStats Stats[]; };
+layout(std430, set = 0, binding = 6) readonly  buffer BufBricks  { uint ActiveBricks[]; };
+layout(std430, set = 0, binding = 8) coherent  buffer BufRawStats {
+    float ema_mean[8];
+    float ema_var[8];
+    float coverage[8];
+    uint  born_per_ch[8];
+    uint  mitosis_splits;
+    uint  probe_samples;
+    uint  rpad0;
+    uint  rpad1;
+} RawSt;
+layout(std430, set = 0, binding = 9) readonly  buffer BufDna      { uvec2 Dna[]; };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform Push {
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, dream_mode, pad1;
+} pc;
+
+shared float s_act[64];
+shared uint  s_phaseMask;
+shared uint  s_layerPosU;
+shared uint  s_layerCntU;
+
+float sampleGridSdf(ivec3 c) {
+    ivec3 cc = clamp(c, ivec3(0), ivec3(31, 31, 15));
+    return unpackHalf2x16(WorldPack[uint(cc.x) + (uint(cc.y) << 5u) + (uint(cc.z) << 10u)]).x;
+}
+
+void sampleRawVec(vec3 p, vec3 rDir, out float hitT, out float raw[8]) {
+    float t = 0.35;
+    hitT = 6.5;
+    vec3 hitPos = p + rDir * 6.5;
+    for (int st = 0; st < 8; ++st) {
+        vec3 q = p + rDir * t;
+        float boxD = min(min(10.0 - abs(q.x), 10.0 - abs(q.y)), 5.5 - abs(q.z));
+        float d = boxD;
+        if (boxD > 0.0) {
+            ivec3 cc = ivec3(
+                clamp((q.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+            );
+            d = min(boxD, sampleGridSdf(cc));
+        }
+        if (d < 0.22) { hitT = t; hitPos = q; break; }
+        t += clamp(d * 0.72, 0.28, 1.35);
+        if (t >= 6.5) break;
+    }
+    if (hitT >= 6.4) {
+        raw[0] = -1.0;
+        for (int c = 1; c < 8; ++c) raw[c] = 0.0;
+        return;
+    }
+    ivec3 hc = ivec3(
+        clamp((hitPos.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((hitPos.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((hitPos.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+    );
+    uint widx = uint(hc.x) + (uint(hc.y) << 5u) + (uint(hc.z) << 10u);
+    raw[0] = clamp(1.0 - hitT / 6.5, 0.0, 1.0);
+    raw[1] = unpackHalf2x16(WorldPack[widx]).y;
+    vec4 wa = unpackUnorm4x8(WorldAttr[widx]) * 2.0 - 1.0;
+    raw[2] = wa.x; raw[3] = wa.y; raw[4] = wa.z; raw[5] = wa.w;
+    raw[6] = clamp((sampleGridSdf(hc + ivec3(1, 0, 0)) - sampleGridSdf(hc - ivec3(1, 0, 0))) * 1.5, -1.0, 1.0);
+    raw[7] = clamp((sampleGridSdf(hc + ivec3(0, 0, 1)) - sampleGridSdf(hc - ivec3(0, 0, 1))) * 1.5, -1.0, 1.0);
+}
+
+uint flatIdx(ivec3 p) { return uint(p.x) + (uint(p.y) << 5u) + (uint(p.z) << 10u); }
+
+// Интерфейс картриджа: мозгу плевать, что именно создаёт dSolid и fField!
+void sampleWorldField(vec3 q, uint aid, out float dSolid, out float fField) {
+    float boxD = min(min(10.0 - abs(q.x), 10.0 - abs(q.y)), 5.5 - abs(q.z));
+    if (boxD <= 0.0) {
+        dSolid = boxD;
+        fField = 0.0;
+    } else {
+        vec3 uvw = vec3(
+            clamp((q.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((q.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((q.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+        );
+        ivec3 c = ivec3(uvw);
+        vec2  w = unpackHalf2x16(WorldPack[uint(c.x) + (uint(c.y) << 5u) + (uint(c.z) << 10u)]);
+        dSolid = min(boxD, w.x);
+        fField = w.y;
+    }
+
+    // Интерактивный источник поля из Shared I/O Bus
+    vec4 em0 = Body[aid].emit0;
+    if (abs(em0.w) > 1e-4) {
+        vec3 diff = q - em0.xyz;
+        float fObj = em0.w / (1.0 + 0.18 * dot(diff, diff));
+        fField = max(fField, fObj);
+    }
+}
+
+vec3 eyeRayDir(float yaw, float pitch, uint packedGene) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    vec3 fwd   = vec3(cp * cy, cp * sy, sp);
+    vec3 right = vec3(sy, -cy, 0.0);
+    vec3 up    = vec3(-sp * cy, -sp * sy, cp);
+
+    float az = (float(bitfieldExtract(int(packedGene), 0, 8)) / 127.0) * 2.35;
+    float el = (float(bitfieldExtract(int(packedGene), 8, 8)) / 127.0) * 1.25;
+    float ce = cos(el), se = sin(el);
+    return normalize(fwd * (ce * cos(az)) + right * (ce * sin(az)) + up * se);
+}
+
+int updI8(int w, float delta) {
+    return clamp(w + int(round(delta)), -120, 120);
+}
+
+float readNbrAct(uint base, ivec3 gp, ivec3 lp, ivec3 d) {
+    ivec3 np = gp + d;
+    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(32)))) return 0.0;
+    ivec3 nl = lp + d;
+    if (all(greaterThanEqual(nl, ivec3(0))) && all(lessThan(nl, ivec3(4)))) {
+        return s_act[uint(nl.x) + (uint(nl.y) << 2u) + (uint(nl.z) << 4u)];
+    }
+    return unpackHalf2x16(HotIn[base + flatIdx(np)]).x;
+}
+
+float fastTanh(float x) {
+    float xc = clamp(x, -3.0, 3.0);
+    float x2 = xc * xc;
+    return xc * (27.0 + x2) / (27.0 + 9.0 * x2);
+}
+
+float fastExpNeg(float x) {
+    float t = 1.0 + x * 0.25;
+    float t2 = t * t;
+    return 1.0 / (t2 * t2);
+}
+
+float fastLog2Ratio(float num, float den) {
+    num = max(num, 1e-6);
+    den = max(den, 1e-6);
+    float res = float(int(floatBitsToUint(num)) - int(floatBitsToUint(den))) * 1.1920929e-7;
+    return (isnan(res) || isinf(res)) ? 0.0 : clamp(res, -32.0, 32.0);
+}
+
+float ternaryAddFast(uint packed, int slot, float val, uint flipBit) {
+    uint code = bitfieldExtract(packed, slot * 2, 2);
+    uint mask = (code != 0u) ? 0xFFFFFFFFu : 0u;
+    uint signXor = ((code == 2u) ? 0x80000000u : 0u) ^ (flipBit << 31u);
+    return uintBitsToFloat((floatBitsToUint(val) ^ signXor) & mask);
+}
+
+void main() {
+    uint pb  = ActiveBricks[gl_WorkGroupID.x];
+    uint bx  =  pb        & 7u;
+    uint by  = (pb >> 3u) & 7u;
+    uint bz  = (pb >> 6u) & 7u;
+    uint aid = (pb >> 9u) & 15u;
+
+    ivec3 lp   = ivec3(gl_LocalInvocationID.xyz);
+    ivec3 gp   = ivec3((bx << 2u) + uint(lp.x), (by << 2u) + uint(lp.y), (bz << 2u) + uint(lp.z));
+    uint  base = aid * 32768u;
+    uint  idx  = base + flatIdx(gp);
+    uint  lid  = uint(lp.x) + (uint(lp.y) << 2u) + (uint(lp.z) << 4u);
+
+    uvec4 sc   = StepCache[idx];          // 16B coalesced fetch!
+    uint  role = sc.y & 3u;
+    vec2  hot  = unpackHalf2x16(HotIn[idx]); // .x = act, .y = pred_err
+
+    s_act[lid] = hot.x;
+    if (lid == 0u) { s_phaseMask = 0u; s_layerPosU = 0u; s_layerCntU = 0u; }
+    barrier();
+
+    bool isAssocHub = (role == 1u && (sc.w & 15u) == 0u);
+    if (isAssocHub && hot.x > 0.30) {
+        atomicOr(s_phaseMask, 1u << (lid & 7u));
+    }
+    if (role == 1u && bitfieldExtract(sc.x, 26, 2) >= 2u) {
+        atomicAdd(s_layerPosU, uint(clamp(hot.x, 0.0, 1.0) * 1024.0));
+        atomicAdd(s_layerCntU, 1u);
+    }
+    barrier();
+
+    uint phase     = Ctrl[aid].context_phase & 3u;
+    bool gest      = ((pc.pad1 >> 16u) & 1u) != 0u;
+    bool subHybrid = ((pc.pad1 >> 17u) & 1u) != 0u;
+
+    if (subHybrid && phase < 2u && !gest) {
+        return;
+    }
+
+    uvec4 aliveBallot = subgroupBallot(role != 0u);
+    if (aliveBallot == uvec4(0u) || role == 0u) {
+        HotOut[idx] = subHybrid ? HotIn[idx] : 0u;
+        return;
+    }
+
+    if (subHybrid && role == 3u && (phase >= 2u || gest) && aid == 0u &&
+        gp == ivec3(12, 14, 15) && pc.subtick == 0u && pc.dream_mode == 0u &&
+        (Ctrl[0].slot_flags & 2u) == 0u && (pc.lr > 0.0 || RawSt.probe_samples < 32u)) {
+        vec3 p0 = Body[0].pos_yaw.xyz;
+        uint sseed = Ctrl[0].step_seed ^ (pc.phys_step * 747796405u);
+        for (int sck = 0; sck < 2; ++sck) {
+            uint h1 = sseed ^ uint(sck * 0x9E3779B9u);
+            h1 ^= h1 >> 16u; h1 *= 0x7FEB352Du; h1 ^= h1 >> 15u;
+            float dy = (float(int(h1 & 255u)) / 127.5 - 1.0) * 0.45;
+            float dp = (float(int((h1 >> 8u) & 255u)) / 127.5 - 1.0) * 0.45;
+            float cy = cos(Body[0].pos_yaw.w + dy), sy = sin(Body[0].pos_yaw.w + dy);
+            float cp = cos(Body[0].att_meta.x + dp), sp = sin(Body[0].att_meta.x + dp);
+            vec3 sDir = vec3(cp * cy, cp * sy, sp);
+            float sht = 6.5;
+            float sraw[8];
+            sampleRawVec(p0, sDir, sht, sraw);
+            if (sht < 6.4) {
+                for (int ch = 0; ch < 8; ++ch) {
+                    float m = RawSt.ema_mean[ch];
+                    float nm = 0.985 * m + 0.015 * sraw[ch];
+                    float dv = sraw[ch] - nm;
+                    float nv = 0.985 * RawSt.ema_var[ch] + 0.015 * (dv * dv);
+                    RawSt.ema_mean[ch] = (isnan(nm) || isinf(nm)) ? 0.0 : clamp(nm, -2.0, 2.0);
+                    RawSt.ema_var[ch]  = (isnan(nv) || isinf(nv)) ? 0.0 : clamp(nv, 0.0, 4.0);
+                }
+                RawSt.probe_samples += 1u;
+            }
+        }
+    }
+
+    // --- ГЛАЗА (ROLE_INPUT) ---
+    if (role == 2u) {
+        uint eyeOwner = ((Pool[idx].active_mask & (1u << 16u)) != 0u) ? bitfieldExtract(sc.x, 26, 2) : 0u;
+        bool eyeProt  = (eyeOwner == 3u) && ((sc.y & 128u) != 0u);
+        if ((eyeOwner != 0u && eyeOwner != phase) || (gest && eyeProt)) {
+            HotOut[idx] = 0u;
+            return;
+        }
+        if (pc.subtick > 0u) {
+            HotOut[idx] = HotIn[idx]; // 4B pass-through, 0 чтений Pool!
+            return;
+        }
+        NeuroMetaCluster c = Pool[idx];
+        if (eyeOwner == phase && phase >= 2u) {
+            float stim = 0.0, surprise = 0.0;
+            if (pc.dream_mode == 0u && (Ctrl[aid].slot_flags & 2u) == 0u) {
+                vec3 p = Body[aid].pos_yaw.xyz;
+                vec3 rDir = eyeRayDir(Body[aid].pos_yaw.w, Body[aid].att_meta.x, c.w_local_packed);
+                float hitT = 6.5;
+                float raw[8];
+                sampleRawVec(p, rDir, hitT, raw);
+                uint diff_probe = c.active_mask & 1u;
+                if (diff_probe == 1u) {
+                    float yaw2 = Body[aid].pos_yaw.w + (((c.seed_hash & 1u) != 0u) ? 0.14 : 0.0);
+                    float pit2 = Body[aid].att_meta.x + (((c.seed_hash & 1u) == 0u) ? 0.14 : 0.0);
+                    vec3 rDir2 = eyeRayDir(yaw2, pit2, c.w_local_packed);
+                    float hitT2 = 6.5;
+                    float raw2[8];
+                    sampleRawVec(p, rDir2, hitT2, raw2);
+                    for (int ch = 0; ch < 8; ++ch) raw[ch] -= 0.7 * raw2[ch];
+                }
+                float dotVal = 0.0;
+                for (int ch = 0; ch < 8; ++ch) {
+                    uint wword = (ch < 4) ? c.w_lat_lo : c.w_lat_hi;
+                    float kv = float(bitfieldExtract(int(wword), (ch & 3) * 8, 8)) / 127.0;
+                    float zc = (RawSt.ema_var[ch] > 0.0004)
+                             ? clamp((raw[ch] - ((diff_probe == 1u) ? 0.0 : RawSt.ema_mean[ch])) * inversesqrt(RawSt.ema_var[ch] + 4e-4), -3.0, 3.0)
+                             : ((abs(kv) > 0.25) ? clamp(raw[ch], -1.0, 1.0) : 0.0);
+                    dotVal += kv * zc;
+                }
+                stim = fastTanh(1.15 * dotVal);
+                if (isnan(stim) || isinf(stim)) stim = 0.0;
+                stim = clamp(stim, -1.0, 1.0);
+                surprise = clamp(stim - c.trace, -2.0, 2.0);
+                if (isnan(surprise) || isinf(surprise)) surprise = 0.0;
+            }
+            Pool[idx].act = stim;
+            Pool[idx].pred_err = surprise;
+            HotOut[idx] = packHalf2x16(vec2(stim, surprise));
+            return;
+        }
+        if ((phase >= 2u || gest) && aid == 0u && gp == ivec3(6, 12, 12) && pc.dream_mode == 0u &&
+            (Ctrl[0].slot_flags & 2u) == 0u && (pc.lr > 0.0 || RawSt.probe_samples < 32u)) {
+            vec3 p0 = Body[0].pos_yaw.xyz;
+            uint sseed = Ctrl[0].step_seed ^ (pc.phys_step * 747796405u);
+            for (int sck = 0; sck < 2; ++sck) {
+                uint h1 = sseed ^ uint(sck * 0x9E3779B9u);
+                h1 ^= h1 >> 16u; h1 *= 0x7FEB352Du; h1 ^= h1 >> 15u;
+                float dy = (float(int(h1 & 255u)) / 127.5 - 1.0) * 0.45;
+                float dp = (float(int((h1 >> 8u) & 255u)) / 127.5 - 1.0) * 0.45;
+                float cy = cos(Body[0].pos_yaw.w + dy), sy = sin(Body[0].pos_yaw.w + dy);
+                float cp = cos(Body[0].att_meta.x + dp), sp = sin(Body[0].att_meta.x + dp);
+                vec3 sDir = vec3(cp * cy, cp * sy, sp);
+                float sht = 6.5;
+                float sraw[8];
+                sampleRawVec(p0, sDir, sht, sraw);
+                if (sht < 6.4) {
+                    for (int ch = 0; ch < 8; ++ch) {
+                        float m = RawSt.ema_mean[ch];
+                        float nm = 0.985 * m + 0.015 * sraw[ch];
+                        float dv = sraw[ch] - nm;
+                        float nv = 0.985 * RawSt.ema_var[ch] + 0.015 * (dv * dv);
+                        RawSt.ema_mean[ch] = (isnan(nm) || isinf(nm)) ? 0.0 : clamp(nm, -2.0, 2.0);
+                        RawSt.ema_var[ch]  = (isnan(nv) || isinf(nv)) ? 0.0 : clamp(nv, 0.0, 4.0);
+                    }
+                    RawSt.probe_samples += 1u;
+                }
+            }
+        }
+        float prevAct  = hot.x;
+        float prev2Act = float(bitfieldExtract(int(c.w_local_packed), 24, 8)) / 127.0;
+        float prevDAct = prevAct - prev2Act;
+        float stim = 0.0, surprise = 0.0;
+
+        if (pc.dream_mode == 0u && (Ctrl[aid].slot_flags & 2u) == 0u) {
+            vec3 p = Body[aid].pos_yaw.xyz;
+            vec3 rDir = eyeRayDir(Body[aid].pos_yaw.w, Body[aid].att_meta.x, c.w_local_packed);
+            float t = 0.45, hitT = 14.0;
+            float posPeak = 0.0, negPeak = 0.0;
+            for (int st = 0; st < 6; ++st) {
+                vec3 q = p + rDir * t;
+                float boxD = min(min(10.0 - abs(q.x), 10.0 - abs(q.y)), 5.5 - abs(q.z));
+                float dSolid = boxD;
+                if (boxD > 0.0) {
+                    vec3 uvw = vec3(
+                        clamp((q.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                        clamp((q.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                        clamp((q.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+                    );
+                    ivec3 cc = ivec3(uvw);
+                    vec2 w = unpackHalf2x16(WorldPack[uint(cc.x) + (uint(cc.y) << 5u) + (uint(cc.z) << 10u)]);
+                    posPeak = max(posPeak, max(w.y, 0.0));
+                    negPeak = min(negPeak, min(w.y, 0.0));
+                    dSolid = min(boxD, w.x);
+                }
+                if (dSolid < 0.10) { hitT = t; break; }
+                t += max(dSolid, 0.25);
+                if (t >= 14.0) break;
+            }
+
+            float fHere = 0.0;
+            float boxH  = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 5.5 - abs(p.z));
+            if (boxH > 0.0) {
+                vec3 huvw = vec3(
+                    clamp((p.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                    clamp((p.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                    clamp((p.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+                );
+                ivec3 hc = ivec3(huvw);
+                fHere = max(unpackHalf2x16(WorldPack[uint(hc.x) + (uint(hc.y) << 5u) + (uint(hc.z) << 10u)]).y, 0.0);
+            }
+
+            float fEnd = 0.002;
+            float tEnd = min(hitT, 4.0);
+            vec3  pEnd = p + rDir * tEnd;
+            bool  hasPosEmitter = false;
+
+            vec4 em0 = Body[aid].emit0;
+            if (em0.w > 1e-4) {
+                hasPosEmitter = true;
+                vec3  toSrc0 = em0.xyz - p;
+                fHere        = max(fHere, em0.w * fastExpNeg(0.20 * length(toSrc0)));
+                float tProj0 = clamp(dot(toSrc0, rDir), 0.45, hitT);
+                posPeak      = max(posPeak, em0.w * fastExpNeg(0.20 * length((p + rDir * tProj0) - em0.xyz)));
+                fEnd         = max(fEnd,    em0.w * fastExpNeg(0.20 * length(pEnd - em0.xyz)));
+            } else if (em0.w < -1e-4) {
+                vec3  toN0 = em0.xyz - p;
+                float tPN0 = clamp(dot(toN0, rDir), 0.45, hitT);
+                vec3  dN0  = (p + rDir * tPN0) - em0.xyz;
+                negPeak    = min(negPeak, -abs(em0.w) / (1.0 + 0.38 * dot(dN0, dN0)));
+            }
+
+            vec4 em1 = Body[aid].emit1;
+            if (em1.w > 1e-4) {
+                hasPosEmitter = true;
+                vec3  toSrc1 = em1.xyz - p;
+                fHere        = max(fHere, em1.w * fastExpNeg(0.20 * length(toSrc1)));
+                float tProj1 = clamp(dot(toSrc1, rDir), 0.45, hitT);
+                posPeak      = max(posPeak, em1.w * fastExpNeg(0.20 * length((p + rDir * tProj1) - em1.xyz)));
+                fEnd         = max(fEnd,    em1.w * fastExpNeg(0.20 * length(pEnd - em1.xyz)));
+            } else if (em1.w < -1e-4) {
+                vec3  toN1 = em1.xyz - p;
+                float tPN1 = clamp(dot(toN1, rDir), 0.45, hitT);
+                vec3  dN1  = (p + rDir * tPN1) - em1.xyz;
+                negPeak    = min(negPeak, -abs(em1.w) / (1.0 + 0.38 * dot(dN1, dN1)));
+            }
+
+            float fFloor = max(fHere, 0.005);
+            float posContrast;
+            if (posPeak > fFloor * 1.01) {
+                posContrast = fastTanh(0.866 * fastLog2Ratio(posPeak, fFloor));
+            } else if (hasPosEmitter) {
+                posContrast = fastTanh(0.866 * fastLog2Ratio(fEnd, fFloor));
+            } else {
+                posContrast = fastTanh(0.866 * fastLog2Ratio(max(posPeak, 0.002), fFloor));
+            }
+
+            float dynWarn = clamp(-negPeak, 0.0, 1.0);
+            float geom    = (hitT < 3.6) ? clamp((3.6 - hitT) / 3.2, 0.0, 1.0) : 0.0;
+            float spatial = max(geom, 0.90 * dynWarn);
+
+            float tuneAng = 0.15 + (float(bitfieldExtract(c.w_local_packed, 18, 6)) / 63.0) * 1.27;
+            stim = clamp(0.90 * cos(tuneAng) * (-spatial) + 1.15 * sin(tuneAng) * posContrast, -1.0, 1.0);
+
+            surprise = clamp(stim - c.trace, -2.0, 2.0);
+            c.pred_err = surprise;
+            atomicAdd(Stats[aid].surprise_accum_q16, uint(abs(surprise) * 65536.0));
+            atomicAdd(Stats[aid].surprise_samples, 1u);
+
+            if (phase == 0u && pc.lr > 0.0 && aid >= 2u && (Ctrl[aid].slot_flags & 1u) == 0u) {
+                float mYaw   = 0.5 * (Motor[aid].axis[0] + Motor[aid].axis[1]);
+                float mPitch = 0.5 * (Motor[aid].axis[2] + Motor[aid].axis[3]);
+                float mThr   = 0.5 * (Motor[aid].axis[4] + Motor[aid].axis[5]);
+                float slotLr = (aid < 8u) ? (pc.lr * 0.25) : (pc.lr * 0.65);
+                float gStep  = surprise * 10.0 * slotLr;
+                int w0 = updI8(bitfieldExtract(int(c.w_lat_lo),  0, 8), gStep * prevAct);
+                int w1 = updI8(bitfieldExtract(int(c.w_lat_lo),  8, 8), gStep * prevDAct);
+                int w2 = updI8(bitfieldExtract(int(c.w_lat_lo), 16, 8), gStep * mYaw);
+                int w3 = updI8(bitfieldExtract(int(c.w_lat_lo), 24, 8), gStep * mPitch);
+                int w4 = updI8(bitfieldExtract(int(c.w_lat_hi),  0, 8), gStep * mThr);
+                int w5 = updI8(bitfieldExtract(int(c.w_lat_hi),  8, 8), gStep * 0.5);
+                c.w_lat_lo = uint(w0 & 0xFF) | (uint(w1 & 0xFF) << 8u) | (uint(w2 & 0xFF) << 16u) | (uint(w3 & 0xFF) << 24u);
+                c.w_lat_hi = uint(w4 & 0xFF) | (uint(w5 & 0xFF) << 8u);
+            }
+        } else {
+            stim = clamp(c.trace * 1.06, -1.0, 1.0);
+        }
+
+        if (isnan(stim) || isinf(stim)) stim = 0.0;
+        if (isnan(surprise) || isinf(surprise)) surprise = 0.0;
+        stim = clamp(stim, -1.0, 1.0);
+        int prevQ = clamp(int(round(prevAct * 127.0)), -127, 127);
+        if (phase == 0u) {
+            c.w_local_packed = bitfieldInsert(c.w_local_packed, uint(prevQ & 0xFF), 24, 8);
+            c.act = stim;
+            Pool[idx] = c;
+        } else {
+            // Hard-lock role == 2u Pool state when phase > 0u (zero eye drift)
+            Pool[idx].act = stim;
+            Pool[idx].pred_err = surprise;
+        }
+        HotOut[idx] = packHalf2x16(vec2(stim, surprise));
+        return;
+    }
+
+    // --- РЕЛЕИ И МОТОРЫ (чистейший 16B+4B L2 проход!) ---
+    uint owner = bitfieldExtract(sc.x, 26, 2);
+    bool isOwner4 = (owner == 3u) && ((sc.y & 128u) != 0u);
+    bool isCogCol = (role == 1u) && (owner == 3u) && !isOwner4 && (phase >= 2u || gest);
+    bool relayActive = (owner == 0u) || (phase == 1u && owner == 1u) || ((phase >= 2u || gest) && owner == 3u && !isOwner4);
+    if (role == 1u && !relayActive) {
+        HotOut[idx] = 0u;
+        return;
+    }
+
+    int s = (gp.x >= 10) ? 2 : 1;
+    float a0 = readNbrAct(base, gp, lp, ivec3(-1,  0,  0));
+    float a1 = readNbrAct(base, gp, lp, ivec3(-1, -s,  0));
+    float a2 = readNbrAct(base, gp, lp, ivec3(-1,  s,  0));
+    float a3 = readNbrAct(base, gp, lp, ivec3(-1,  0, -s));
+    float a4 = readNbrAct(base, gp, lp, ivec3(-1,  0,  s));
+    float a5 = readNbrAct(base, gp, lp, ivec3(-2,  0,  0));
+
+    if (isAssocHub || gp.x == 7) {
+        float h0 = 0.5 * ((a1 + a2) + (a3 + a4));
+        float h1 = 0.5 * ((a1 - a2) + (a3 - a4));
+        float h2 = 0.5 * ((a1 + a2) - (a3 + a4));
+        float h3 = 0.5 * ((a1 - a2) - (a3 - a4));
+        a1 = h0; a2 = h1; a3 = h2; a4 = h3;
+    }
+
+    uint dst0 = sc.z & 0xFFFFu;
+    uint dst1 = sc.z >> 16u;
+    float ax0 = (dst0 < 32768u) ? unpackHalf2x16(HotIn[base + dst0]).x : 0.0;
+    float ax1 = (dst1 < 32768u) ? unpackHalf2x16(HotIn[base + dst1]).x : 0.0;
+
+    float biasVal = float(bitfieldExtract(int(sc.y), 8, 8)) * 0.025;
+    uint  pMask   = (role == 1u && !isAssocHub) ? s_phaseMask : 0u;
+
+    float branchA = biasVal;
+    float branchB = 0.0;
+    uint thinkOp = isCogCol ? bitfieldExtract(sc.y, 4, 3) : 0u;
+    bool gestMotorHandled = false;
+    float gestRawAct = 0.0;
+    if (gest && role == 3u) {
+        float mSum = biasVal;
+        const ivec3 nOff[6] = ivec3[6](
+            ivec3(-1,  0,  0), ivec3(-1, -s,  0), ivec3(-1,  s,  0),
+            ivec3(-1,  0, -s), ivec3(-1,  0,  s), ivec3(-2,  0,  0)
+        );
+        float nVals[6] = float[6](a0, a1, a2, a3, a4, a5);
+        for (int k = 0; k < 6; ++k) {
+            ivec3 np = gp + nOff[k];
+            uint so = 0u;
+            if (all(greaterThanEqual(np, ivec3(0))) && all(lessThan(np, ivec3(32)))) {
+                so = bitfieldExtract(StepCache[base + flatIdx(np)].x, 26, 2);
+            }
+            if (so == 0u) mSum += ternaryAddFast(sc.x, k, nVals[k], 0u);
+        }
+        uint o6 = (dst0 < 32768u) ? bitfieldExtract(StepCache[base + dst0].x, 26, 2) : 0u;
+        uint o7 = (dst1 < 32768u) ? bitfieldExtract(StepCache[base + dst1].x, 26, 2) : 0u;
+        if (o6 == 0u) mSum += ternaryAddFast(sc.x, 6, ax0, 0u);
+        if (o7 == 0u) mSum += ternaryAddFast(sc.x, 7, ax1, 0u);
+
+        float eSum = 0.0;
+        uint c2 = bitfieldExtract(sc.x, 20, 10);
+        if (c2 > 0u && c2 <= 800u) {
+            uint cc = c2 - 1u;
+            uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+            uvec4 rsc = StepCache[base + ridx];
+            if (bitfieldExtract(rsc.x, 26, 2) == 3u && (rsc.y & 128u) == 0u) {
+                eSum += ternaryAddFast(sc.x, 15, unpackHalf2x16(HotIn[base + ridx]).x, 0u);
+            }
+        }
+        NeuroMetaCluster m2 = Pool[base + flatIdx(ivec3(13, gp.y, gp.z))];
+        uint words[6] = uint[6](m2.w_local_packed, m2.w_lat_lo, m2.w_lat_hi, m2.axon_dst0, m2.axon_dst1, m2.seed_hash);
+        for (int w = 0; w < 6; ++w) {
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint slot12 = (words[w] >> uint(s2 * 12)) & 0xFFFu;
+                uint ac = slot12 & 1023u;
+                uint tq = (slot12 >> 10u) & 3u;
+                if (ac > 0u && ac <= 800u && (tq == 1u || tq == 2u)) {
+                    uint cc = ac - 1u;
+                    uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                    uvec4 rsc = StepCache[base + ridx];
+                    if (bitfieldExtract(rsc.x, 26, 2) == 3u && (rsc.y & 128u) == 0u) {
+                        float v = unpackHalf2x16(HotIn[base + ridx]).x;
+                        eSum += (tq == 1u) ? v : -v;
+                    }
+                }
+            }
+        }
+        float motherAct = fastTanh(mSum * 0.72);
+        float gAlpha = clamp(float(pc.pad1 & 0xFFFFu) / 65535.0, 0.0, 1.0);
+        float mScale = mix(1.0, 0.45, gAlpha);
+        float eScale = mix(0.0, 2.00, gAlpha);
+        gestRawAct = fastTanh((mScale * mSum + eScale * eSum) * 0.72);
+        float embryoAct = fastTanh((0.45 * mSum + 2.00 * eSum) * 0.72);
+        gestMotorHandled = true;
+        if (pc.subtick == 4u) {
+            uint pIdx = base + flatIdx(ivec3(14, gp.y, gp.z));
+            Pool[pIdx].act   = motherAct;
+            Pool[pIdx].trace = embryoAct;
+            float diff = motherAct - gestRawAct;
+            atomicAdd(Stats[aid].err_accum_q16, uint(diff * diff * 65536.0));
+            atomicAdd(Stats[aid].err_samples, 1u);
+        }
+    } else if (phase > 0u && role == 3u) {
+        float sum = biasVal;
+        float core_sum = biasVal;
+        float col_sum  = 0.0;
+        const ivec3 nOff[6] = ivec3[6](
+            ivec3(-1,  0,  0), ivec3(-1, -s,  0), ivec3(-1,  s,  0),
+            ivec3(-1,  0, -s), ivec3(-1,  0,  s), ivec3(-2,  0,  0)
+        );
+        float nVals[6] = float[6](a0, a1, a2, a3, a4, a5);
+        for (int k = 0; k < 6; ++k) {
+            ivec3 np = gp + nOff[k];
+            uint so = 0u;
+            if (all(greaterThanEqual(np, ivec3(0))) && all(lessThan(np, ivec3(32)))) {
+                so = bitfieldExtract(StepCache[base + flatIdx(np)].x, 26, 2);
+            }
+            float tv = ternaryAddFast(sc.x, k, nVals[k], (pMask >> uint(k)) & 1u);
+            if (so == phase) col_sum += tv;
+            else if (so == 0u) core_sum += tv;
+        }
+        uint o6 = (dst0 < 32768u) ? bitfieldExtract(StepCache[base + dst0].x, 26, 2) : 0u;
+        uint o7 = (dst1 < 32768u) ? bitfieldExtract(StepCache[base + dst1].x, 26, 2) : 0u;
+        float tv6 = ternaryAddFast(sc.x, 6, ax0, (pMask >> 6u) & 1u);
+        float tv7 = ternaryAddFast(sc.x, 7, ax1, (pMask >> 7u) & 1u);
+        if (o6 == phase) col_sum += tv6; else if (o6 == 0u) core_sum += tv6;
+        if (o7 == phase) col_sum += tv7; else if (o7 == 0u) core_sum += tv7;
+
+        if (phase == 1u) {
+            uint resPack = Pool[idx].crc32c;
+            uint res0 = resPack & 0xFFFFu;
+            uint res1 = resPack >> 16u;
+            if (res0 > 0u && res0 < 32768u && bitfieldExtract(StepCache[base + res0].x, 26, 2) == 1u) {
+                col_sum += ternaryAddFast(sc.x, 8, unpackHalf2x16(HotIn[base + res0]).x, 0u);
+            }
+            if (res1 > 0u && res1 < 32768u && bitfieldExtract(StepCache[base + res1].x, 26, 2) == 1u) {
+                col_sum += ternaryAddFast(sc.x, 9, unpackHalf2x16(HotIn[base + res1]).x, 0u);
+            }
+            sum = core_sum + 1.45 * col_sum;
+        } else {
+            uint c2 = bitfieldExtract(sc.x, 20, 10);
+            if (c2 > 0u && c2 <= 800u) {
+                uint cc = c2 - 1u;
+                uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                if (bitfieldExtract(StepCache[base + ridx].x, 26, 2) == phase) {
+                    col_sum += ternaryAddFast(sc.x, 15, unpackHalf2x16(HotIn[base + ridx]).x, 0u);
+                }
+            }
+            NeuroMetaCluster m2 = Pool[base + flatIdx(ivec3(13, gp.y, gp.z))];
+            uint words[6] = uint[6](m2.w_local_packed, m2.w_lat_lo, m2.w_lat_hi, m2.axon_dst0, m2.axon_dst1, m2.seed_hash);
+            for (int w = 0; w < 6; ++w) {
+                for (int s2 = 0; s2 < 2; ++s2) {
+                    uint slot12 = (words[w] >> uint(s2 * 12)) & 0xFFFu;
+                    uint ac = slot12 & 1023u;
+                    uint tq = (slot12 >> 10u) & 3u;
+                    if (ac > 0u && ac <= 800u && (tq == 1u || tq == 2u)) {
+                        uint cc = ac - 1u;
+                        uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                        if (bitfieldExtract(StepCache[base + ridx].x, 26, 2) == phase) {
+                            float v = unpackHalf2x16(HotIn[base + ridx]).x;
+                            col_sum += (tq == 1u) ? v : -v;
+                        }
+                    }
+                }
+            }
+            sum = 0.45 * core_sum + 2.00 * col_sum;
+        }
+        branchA = sum;
+    } else {
+        float t0 = ternaryAddFast(sc.x, 0, a0,  (pMask >> 0u) & 1u);
+        float t1 = ternaryAddFast(sc.x, 1, a1,  (pMask >> 1u) & 1u);
+        float t2 = ternaryAddFast(sc.x, 2, a2,  (pMask >> 2u) & 1u);
+        float t3 = ternaryAddFast(sc.x, 3, a3,  (pMask >> 3u) & 1u);
+        float t4 = ternaryAddFast(sc.x, 4, a4,  (pMask >> 4u) & 1u);
+        float t5 = ternaryAddFast(sc.x, 5, a5,  (pMask >> 5u) & 1u);
+        float t6 = ternaryAddFast(sc.x, 6, ax0, (pMask >> 6u) & 1u);
+        float t7 = ternaryAddFast(sc.x, 7, ax1, (pMask >> 7u) & 1u);
+        if (isCogCol) {
+            branchA += t0 + t2 + t4 + t6;
+            branchB += t1 + t3 + t5 + t7;
+            if (isAssocHub) branchA += 2.0 * ax0 * ax1;
+        } else {
+            float seqSum = biasVal;
+            seqSum += t0; seqSum += t1; seqSum += t2; seqSum += t3;
+            seqSum += t4; seqSum += t5; seqSum += t6; seqSum += t7;
+            if (isAssocHub) seqSum += 2.0 * ax0 * ax1;
+            if (phase == 0u && role == 3u) {
+                uint c2 = bitfieldExtract(sc.x, 20, 10);
+                if (c2 > 0u && c2 <= 800u) {
+                    uint cc = c2 - 1u;
+                    uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                    if (bitfieldExtract(StepCache[base + ridx].x, 26, 2) == 0u) {
+                        seqSum += ternaryAddFast(sc.x, 15, unpackHalf2x16(HotIn[base + ridx]).x, 0u);
+                    }
+                }
+                NeuroMetaCluster m2 = Pool[base + flatIdx(ivec3(13, gp.y, gp.z))];
+                uint words[6] = uint[6](m2.w_local_packed, m2.w_lat_lo, m2.w_lat_hi, m2.axon_dst0, m2.axon_dst1, m2.seed_hash);
+                if ((words[0] | words[1] | words[2] | words[3] | words[4] | words[5]) != 0u) {
+                    for (int w = 0; w < 6; ++w) {
+                        for (int s2 = 0; s2 < 2; ++s2) {
+                            uint slot12 = (words[w] >> uint(s2 * 12)) & 0xFFFu;
+                            uint ac = slot12 & 1023u;
+                            uint tq = (slot12 >> 10u) & 3u;
+                            if (ac > 0u && ac <= 800u && (tq == 1u || tq == 2u)) {
+                                uint cc = ac - 1u;
+                                uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                                if (bitfieldExtract(StepCache[base + ridx].x, 26, 2) == 0u) {
+                                    float v = unpackHalf2x16(HotIn[base + ridx]).x;
+                                    seqSum += (tq == 1u) ? v : -v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            branchA = seqSum;
+        }
+    }
+
+    uint memMode = (role == 1u && gp.x >= 9 && gp.x <= 11) ? bitfieldExtract(sc.x, 24, 2) : 0u;
+    if (isCogCol) {
+        if (memMode == 0u) {
+            uint pid = Pool[idx].crc32c;
+            if (pid > 0u && pid < 32768u) {
+                float pAct = unpackHalf2x16(HotIn[base + pid]).x;
+                float gate = clamp(0.18 + 0.82 * max(pAct, 0.0), 0.0, 1.0);
+                branchA *= gate;
+                branchB *= gate;
+            }
+        }
+        if (s_layerCntU > 1u) {
+            float meanPos = (float(s_layerPosU) / 1024.0) / float(s_layerCntU);
+            branchA -= 0.15 * meanPos;
+            branchB -= 0.15 * meanPos;
+        }
+    }
+    float total = branchA + branchB;
+    float memEcho = 0.0;
+    if (memMode > 0u) {
+        memEcho = unpackHalf2x16(Pool[idx].crc32c).y;
+        if (isnan(memEcho) || isinf(memEcho)) memEcho = 0.0;
+        memEcho = clamp(memEcho, -1.0, 1.0);
+    }
+    float opEcho = isCogCol
+                 ? clamp(Pool[idx].morph_z, -1.0, 1.0) : memEcho;
+    if (isnan(opEcho) || isinf(opEcho)) opEcho = 0.0;
+
+    float hx = (isnan(hot.x) || isinf(hot.x)) ? 0.0 : clamp(hot.x, -1.0, 1.0);
+    float rawAct = 0.0;
+    if (gestMotorHandled) {
+        rawAct = gestRawAct;
+    } else if (isCogCol) {
+        uvec2 dna   = Dna[idx];
+        vec4 g0123  = unpackSnorm4x8(dna.x);
+        vec4 g45tl  = unpackSnorm4x8(dna.y);
+        float g_lin = g0123.x, g_bind = g0123.y, g_veto = g0123.z, g_delta = g0123.w;
+        float g_mem = g45tl.x, g_loop = g45tl.y;
+
+        // 1. He/muPC fan-in scaling: sqrt(2 / fan_in) preserves unit variance without shrinkage
+        uint  w16      = sc.x & 0xFFFFu;
+        uint  act_bits = (w16 | (w16 >> 1u)) & 0x5555u;
+        float fan_in   = max(float(bitCount(act_bits)), 1.0);
+        float mu_scale = 1.41421356 * inversesqrt(fan_in);
+
+        // 2. Prospective current on Lin/Veto branches (cancels tau*w0 phase lag)
+        float prosp_t = clamp(total   - opEcho, -1.5, 1.5);
+        float prosp_a = clamp(branchA - opEcho, -1.5, 1.5);
+
+        // 3. Multi-Timescale Clocks (1/2/4/8 by cortical depth) + CfC Liquid Gate
+        uint  clk_tier   = (gp.x <= 8) ? 0u : ((gp.x == 9) ? 1u : ((gp.x == 10) ? 2u : 3u));
+        uint  clk_stride = 1u << clk_tier; // 1, 2, 4, or 8 physical steps
+        float dt         = float(clk_stride);
+        float tau_base   = mix(0.01, 0.35, 1.0 - (g45tl.z * 0.5 + 0.5));
+        float cfc_gate   = 0.5 + 0.5 * fastTanh(branchB);
+        float cfc_dec    = exp(-clamp(dt * (tau_base + 0.35 * cfc_gate), 0.0, 4.0));
+        float cfc_mem    = clamp(opEcho * cfc_dec + (1.0 - cfc_dec) * fastTanh(branchA), -1.0, 1.0);
+        float latch_k    = clamp(g45tl.w * 0.5 + 0.5, 0.0, 1.0);
+
+        float a    = fastTanh(1.35 * branchA);
+        float b    = fastTanh(1.35 * branchB);
+        float cur  = fastTanh(mu_scale * total);
+        float veto = clamp(1.0 - max(b, 0.0), 0.0, 1.0);
+
+        float phi0 = mu_scale * (total + 0.25 * prosp_t);
+        float phi1 = 2.0 * (a * b);
+        float phi2 = mu_scale * (branchA + 0.20 * prosp_a) * veto;
+        float phi3 = 2.0 * (cur - opEcho);
+        float phi4 = 1.35 * cfc_mem;
+        float phi5 = 0.85 * hx;
+        rawAct = fastTanh(g_lin * phi0 + g_bind * phi1 + g_veto * phi2
+                        + g_delta * phi3 + g_mem * phi4 + g_loop * phi5);
+        if (isnan(rawAct) || isinf(rawAct)) rawAct = 0.0;
+
+        if (pc.subtick == 4u && ((pc.phys_step & (clk_stride - 1u)) == 0u)) {
+            float hard_trig = (abs(total) > 0.55) ? (0.82 * sign(total) + 0.18 * opEcho) : (cfc_dec * opEcho);
+            float nOp = clamp(mix(cfc_mem, hard_trig, 0.40 * latch_k), -1.0, 1.0);
+            Pool[idx].morph_z = (isnan(nOp) || isinf(nOp)) ? 0.0 : nOp;
+        }
+    } else {
+        float sum0 = total + ((memMode > 0u) ? 0.35 * memEcho : 0.0);
+        if (isnan(sum0) || isinf(sum0)) sum0 = 0.0;
+        rawAct = (role == 3u) ? fastTanh(sum0 * 0.72) : fastTanh(max(0.0, sum0) * 0.90);
+    }
+    float new_act = 0.10 * hx + 0.90 * rawAct;
+    if (isnan(new_act) || isinf(new_act)) { new_act = 0.0; atomicAdd(Stats[aid].nan_count, 1u); }
+    new_act = clamp(new_act, -1.0, 1.0);
+
+    if (memMode > 0u && pc.subtick == 4u) {
+        float alpha = (memMode == 1u) ? 0.88 : ((memMode == 2u) ? 0.95 : 0.98);
+        memEcho = clamp(alpha * memEcho + (1.0 - alpha) * new_act, -1.0, 1.0);
+        if (isnan(memEcho) || isinf(memEcho)) memEcho = 0.0;
+        Pool[idx].crc32c = packHalf2x16(vec2(0.0, memEcho));
+    }
+
+    uint packedOut = packHalf2x16(vec2(new_act, hot.y));
+    HotOut[idx] = packedOut;
+    if (role == 3u && pc.subtick == 4u && (!subHybrid || phase >= 2u || gest)) {
+        uint motorIdx = uint(gp.y - 14) * 2u + uint(gp.z - 15);
+        if (motorIdx < 6u) {
+            Motor[aid].axis[motorIdx] = unpackHalf2x16(packedOut).x;
+        }
+    }
+}

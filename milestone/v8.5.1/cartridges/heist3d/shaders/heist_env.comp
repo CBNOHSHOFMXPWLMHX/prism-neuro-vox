@@ -1,0 +1,258 @@
+#version 450
+#include "prism_io_bus.glsl"
+
+layout(local_size_x = 16) in;
+
+struct HeistAgent {
+    vec4  pos_yaw;
+    vec4  att_vel;
+    float reward_accum;
+    float min_sdf_accum;
+    uint  heists;
+    uint  keys_grabbed;
+    uint  alarm_trips;
+    uint  scanner_hits;
+    uint  vent_runs;
+    uint  overrides;
+    uint  stealth_dodges;
+    uint  has_key;
+    uint  breaker_tripped;
+    uint  key_side;
+    uint  in_vent;
+    uint  stealth_cd;
+    uint  idle_steps;
+    uint  idle_timeouts;
+    uint  ep_steps;
+    uint  wall_cols;
+};
+
+layout(set = 0, binding = 0, std430) buffer HeistAgentSSBO { HeistAgent Ag[]; };
+
+layout(push_constant) uniform HeistPC {
+    uint  stage;
+    uint  step_id;
+    uint  ep_seed;
+    uint  mode;
+    float eps_scale;
+    float base_lr;
+    uint  exam_half;
+    uint  pad0;
+} pc;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float rand01(inout uint s) {
+    s = hash_u32(s);
+    return float(s & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void droneBasis(float yaw, float pitch, out vec3 fwd, out vec3 right, out vec3 up) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    fwd   = vec3(cp * cy, cp * sy, sp);
+    right = vec3(sy, -cy, 0.0);
+    up    = vec3(-sp * cy, -sp * sy, cp);
+}
+
+bool inVentShaft(vec3 p) {
+    return (abs(p.x) <= 1.4 && p.y >= -0.5 && p.y <= 2.2 && p.z >= 2.7 && p.z <= 4.6);
+}
+
+float sdBox3(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float samplePhysSdf(vec3 p) {
+    float dBox = min(min(7.8 - abs(p.x), 7.8 - abs(p.y)), 4.8 - abs(p.z));
+    if (inVentShaft(p)) return dBox;
+    float dCeil = sdBox3(p - vec3(0.0, 0.85, 3.85), vec3(7.8, 1.35, 1.25));
+    float dCol  = sdBox3(p - vec3(3.2, 1.4, 0.0), vec3(0.7, 0.7, 2.6));
+    return min(dBox, min(dCeil, dCol));
+}
+
+void writeBus(uint aid, HeistAgent a, vec3 tgt, float r, float errY, float errP, float errT, float td, bool reset_mem) {
+    Body[aid].pos_yaw  = a.pos_yaw;
+    Body[aid].att_meta = vec4(a.att_vel.x, a.att_vel.y, 0.0, 0.0);
+    Body[aid].emit0    = vec4(tgt, 1.0);
+    Body[aid].emit1    = vec4(0.0, 0.0, 0.0, 0.0);
+
+    float slot_lr = 0.0, slot_eps = 0.0;
+    uint  flags   = 0u;
+    if (pc.exam_half != 0u || aid < 2u) {
+        flags = 1u | 4u;
+    } else if (aid < 8u) {
+        slot_lr  = pc.base_lr * 0.30;
+        slot_eps = pc.eps_scale * 0.35;
+    } else {
+        slot_lr  = pc.base_lr;
+        slot_eps = pc.eps_scale * 1.15;
+    }
+    if (reset_mem) flags |= 2u;
+
+    Ctrl[aid].reward        = clamp(r, -30.0, 30.0);
+    Ctrl[aid].lr            = slot_lr;
+    Ctrl[aid].eps           = slot_eps;
+    Ctrl[aid].context_phase = 3u;
+    Ctrl[aid].slot_flags    = flags;
+    Ctrl[aid].step_seed     = hash_u32(pc.step_id * 37u + aid * 131u + pc.ep_seed);
+    Ctrl[aid].pad0          = packHalf2x16(vec2(errY, errP));
+    Ctrl[aid].pad1          = packHalf2x16(vec2(errT, td));
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+
+    HeistAgent a = Ag[aid];
+    if (pc.mode == 0u) {
+        uint rng = hash_u32(pc.ep_seed * 977u + 17u);
+        float jx = (pc.exam_half == 0u) ? ((rand01(rng) - 0.5) * 0.30) : 0.0;
+        float jy = (pc.exam_half == 0u) ? ((rand01(rng) - 0.5) * 0.30) : 0.0;
+        a.pos_yaw       = vec4(jx, -5.2 + jy, 0.0, 1.5707963);
+        a.att_vel       = vec4(0.0, 0.0, 0.25, 0.0);
+        if (pc.step_id == 0u && pc.exam_half == 0u) {
+            a.reward_accum  = 0.0;
+            a.min_sdf_accum = 0.0;
+            a.heists = 0u; a.keys_grabbed = 0u; a.alarm_trips = 0u; a.scanner_hits = 0u;
+            a.vent_runs = 0u; a.overrides = 0u; a.stealth_dodges = 0u; a.idle_timeouts = 0u;
+        }
+        a.has_key         = 0u;
+        a.breaker_tripped = 0u;
+        a.key_side        = (pc.ep_seed & 1u);
+        a.in_vent         = 0u;
+        a.stealth_cd      = 0u;
+        a.idle_steps      = 0u;
+        a.ep_steps        = 0u;
+        Ag[aid] = a;
+        vec3 keyPos = (a.key_side == 0u) ? vec3(-4.2, -1.6, 1.4) : vec3(4.2, -1.6, -1.4);
+        writeBus(aid, a, keyPos, 0.0, 0.0, 0.0, 0.0, 0.0, true);
+        return;
+    }
+
+    float ym = clamp(Motor[aid].axis[0], -1.0, 1.0);
+    float pm = clamp(Motor[aid].axis[1], -1.0, 1.0);
+    float tm = clamp(Motor[aid].axis[2], -1.0, 1.0);
+
+    uint rng = hash_u32(pc.ep_seed * 131u + aid * 977u + pc.step_id * 313u);
+    float eps = (pc.exam_half != 0u || aid < 2u) ? 0.0 : ((aid < 8u) ? pc.eps_scale * 0.35 : pc.eps_scale * 1.15);
+    float expY = clamp(ym + (rand01(rng) * 2.0 - 1.0) * eps * 0.45, -1.0, 1.0);
+    float expP = clamp(pm + (rand01(rng) * 2.0 - 1.0) * eps * 0.35, -1.0, 1.0);
+    float expT = clamp(tm + (rand01(rng) * 2.0 - 1.0) * eps * 0.35, -1.0, 1.0);
+
+    float max_speed = 0.38;
+    float turnRate  = 0.25 - 0.04 * expT;
+    float nyaw      = a.pos_yaw.w + turnRate * expY;
+    float npitch    = 0.90 * expP;
+    float speed     = 0.24 + 0.14 * expT; /* [0.10 .. 0.38], 0.45 * max_speed = 0.171 */
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3 np = a.pos_yaw.xyz + fwd * speed;
+
+    vec3 keyPos   = (a.key_side == 0u) ? vec3(-4.2, -1.6, 1.4) : vec3(4.2, -1.6, -1.4);
+    vec3 vaultPos = vec3(0.0, 5.0, 0.0);
+    vec3 curTgt   = (a.has_key == 0u && a.breaker_tripped == 0u) ? keyPos : vaultPos;
+
+    float dNow  = length(a.pos_yaw.xyz - curTgt);
+    float dNext = length(np - curTgt);
+    float r = clamp((dNow - dNext) * 0.85, -0.35, 0.55);
+
+    bool inVent = inVentShaft(np);
+    if (inVent && np.y > 1.8 && a.in_vent == 0u) {
+        a.vent_runs += 1u;
+        a.in_vent = 1u;
+        r += 3.0;
+    }
+
+    if (a.breaker_tripped == 0u && length(np - vec3(4.5, 1.4, 2.2)) < 1.6) {
+        a.breaker_tripped = 1u;
+        a.has_key = 1u;
+        a.overrides += 1u;
+        a.idle_steps = 0u;
+        r += 28.0;
+    }
+
+    if (a.has_key == 0u && length(np - keyPos) < 1.65) {
+        a.has_key = 1u;
+        a.keys_grabbed += 1u;
+        a.idle_steps = 0u;
+        r += 22.0;
+    }
+
+    if (a.stealth_cd > 0u) a.stealth_cd -= 1u;
+    if (!inVent && a.breaker_tripped == 0u && np.y >= -0.5 && np.y <= 2.2 && np.z < 2.6) {
+        float x_scan = 3.8 * sin(0.09 * float(a.ep_steps));
+        if (abs(np.x - x_scan) < 1.35) {
+            if (speed >= 0.45 * max_speed) {
+                a.scanner_hits += 1u;
+                r -= 3.0;
+            } else if (a.stealth_cd == 0u) {
+                a.stealth_dodges += 1u;
+                a.stealth_cd = 16u;
+                r += 1.5;
+            }
+        }
+    }
+
+    float sdf = samplePhysSdf(np);
+    if (sdf < 0.15) {
+        a.wall_cols += 1u;
+        r -= 0.75;
+        np = a.pos_yaw.xyz - fwd * 0.20;
+        nyaw += 0.55;
+        sdf = max(sdf, 0.0);
+    }
+
+    bool respawned = false;
+    if (length(np - vaultPos) < 1.70) {
+        if (a.has_key == 1u || a.breaker_tripped == 1u) {
+            a.heists += 1u;
+            r += 65.0;
+            a.has_key = 0u;
+            a.breaker_tripped = 0u;
+            a.key_side ^= 1u;
+            a.in_vent = 0u;
+            a.idle_steps = 0u;
+        } else {
+            a.alarm_trips += 1u;
+            r -= 20.0;
+            a.in_vent = 0u;
+        }
+        float jx = (pc.exam_half == 0u) ? ((rand01(rng) - 0.5) * 0.30) : 0.0;
+        float jy = (pc.exam_half == 0u) ? ((rand01(rng) - 0.5) * 0.30) : 0.0;
+        np = vec3(jx, -5.2 + jy, 0.0);
+        nyaw = 1.5707963;
+        respawned = true;
+    } else {
+        a.idle_steps += 1u;
+        if (a.idle_steps >= 80u) {
+            a.idle_timeouts += 1u;
+            a.idle_steps = 0u;
+            r -= 0.50;
+        }
+    }
+
+    a.pos_yaw = vec4(clamp(np, vec3(-7.6, -7.6, -4.6), vec3(7.6, 7.6, 4.6)), nyaw);
+    a.att_vel = vec4(npitch, 0.0, speed, 0.0);
+    a.reward_accum += r;
+    a.min_sdf_accum += max(sdf, 0.0);
+    a.ep_steps += 1u;
+
+    vec3 nextTgt = (a.has_key == 0u && a.breaker_tripped == 0u)
+                 ? ((a.key_side == 0u) ? vec3(-4.2, -1.6, 1.4) : vec3(4.2, -1.6, -1.4))
+                 : vaultPos;
+    vec3 toG = normalize(nextTgt - a.pos_yaw.xyz + vec3(1e-4));
+    float tYaw   = clamp(dot(toG, right) * 1.8, -1.0, 1.0);
+    float tPitch = clamp(dot(toG, up) * 1.8, -1.0, 1.0);
+    float errY   = clamp((tYaw - ym) * 0.75, -1.0, 1.0);
+    float errP   = clamp((tPitch - pm) * 0.75, -1.0, 1.0);
+    float errT   = clamp((0.35 - tm) * 0.60, -1.0, 1.0);
+
+    Ag[aid] = a;
+    writeBus(aid, a, nextTgt, r, errY, errP, errT, clamp(r * 0.15, -1.0, 1.0), respawned);
+}

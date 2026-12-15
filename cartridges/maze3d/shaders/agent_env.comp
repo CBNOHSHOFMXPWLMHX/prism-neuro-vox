@@ -1,0 +1,357 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+struct AgentState {
+    float px, py, pz, yaw;
+    float pitch, speed, goal_x, goal_y;
+    float goal_z, prev_dist, prev_min_sdf, prev_cos_goal;
+    float pred_surprise_ema, baseline_r, last_r, last_td;
+    float err_yaw, err_pitch, err_thr, sim_time;
+    float next_px, next_py, next_pz, next_yaw;
+    float next_pitch, next_speed, reward_accum, dist_accum;
+    float min_sdf_accum, dream_energy_accum, pad0, pad1;
+    uint  goals_hit, collisions, dyn_collisions, steps_done;
+    uint  rng_state, traj_count, episode_step, eval_mode;
+};
+
+layout(std430, set = 0, binding = 0) coherent  buffer BufAgent { AgentState Ag[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufTraj  { vec4 Traj[]; };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform Push {
+    uint  phase, phys_step, eval_mode, ep_id;
+    float eps_scale, start_x, start_y, start_z;
+    float start_yaw, start_pitch;
+    uint  world_stage;
+    uint  world_seed;
+} pc;
+
+uint whash(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+float wrand(uint seed, uint k) {
+    return float(whash(seed ^ (k * 0x9E3779B9u)) & 0xFFFFu) / 65535.0;
+}
+float wrange(uint seed, uint k, float lo, float hi) {
+    return mix(lo, hi, wrand(seed, k));
+}
+
+const float DT_SIM = 0.08;
+
+const vec3 GOAL_SPOTS_3D[10] = vec3[10](
+    vec3( 7.2,  7.2,  3.5), vec3(-7.2, -7.2, -3.5),
+    vec3(-7.2,  7.2, -3.2), vec3( 7.2, -7.2,  3.2),
+    vec3( 0.0,  7.4,  3.6), vec3( 0.0, -7.4, -3.6),
+    vec3( 7.5,  0.0, -3.0), vec3(-7.5,  0.0,  3.0),
+    vec3( 4.0, -3.8,  3.8), vec3(-4.0,  3.8, -3.8)
+);
+
+uint flatIdx(ivec3 p) { return uint(p.x) + (uint(p.y) << 5u) + (uint(p.z) << 10u); }
+
+uint nextRng(inout uint s) { s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u; return s; }
+float randSym(inout uint s) { return float(nextRng(s) & 0xFFFFu) * (2.0 / 65535.0) - 1.0; }
+
+float capsuleSdf(vec3 p, vec3 a, vec3 b, float r) {
+    vec3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+vec4 dynAsteroid(int idx, float t) {
+    if (idx == 0) return vec4(4.4 * cos(t * 0.65),        4.4 * sin(t * 0.65),        3.0 * sin(t * 1.15), 1.30);
+    if (idx == 1) return vec4(6.2 * cos(-t * 0.48 + 2.1), 6.2 * sin(-t * 0.48 + 2.1), 3.4 * cos(t * 0.85), 1.25);
+    if (idx == 2) return vec4(6.0 * sin(t * 0.55 + 0.7),  2.8 * cos(t * 0.42),       -3.3 * sin(t * 0.78), 1.20);
+    return               vec4(2.8 * cos(t * 0.44 + 1.3),  6.0 * sin(t * 0.52 + 1.9),  3.4 * cos(t * 0.95), 1.20);
+}
+
+float arenaSdf3D(vec3 p, float t, out float hitDyn) {
+    float dStat = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 5.5 - abs(p.z));
+    if (pc.world_stage >= 1u) {
+        if (pc.world_seed == 0u) {
+            dStat = min(dStat, length(p.xy) - 1.55);
+            dStat = min(dStat, length(p.xy - vec2(-5.0, -4.4)) - 1.40);
+            dStat = min(dStat, length(p.xy - vec2( 5.0,  4.4)) - 1.40);
+            dStat = min(dStat, capsuleSdf(p, vec3(-7.0,  4.4, 0.0), vec3( 1.2,  4.4, 0.0), 1.25));
+            dStat = min(dStat, capsuleSdf(p, vec3(-1.2, -4.4, 0.0), vec3( 7.0, -4.4, 0.0), 1.25));
+        } else {
+            uint s = pc.world_seed;
+            uint arch = s & 3u;
+            for (uint i = 0u; i < 4u; ++i) {
+                float ang = wrange(s, i * 4u + 0u, 0.0, 6.28318);
+                float rad = wrange(s, i * 4u + 1u, 2.5, 6.2);
+                vec2 baseXY = vec2(cos(ang), sin(ang)) * rad;
+                vec2 tilt   = (arch == 0u) ? vec2(0.0) : vec2(wrange(s, i * 4u + 2u, -1.8, 1.8),
+                                                              wrange(s, i * 4u + 3u, -1.8, 1.8));
+                float r = wrange(s, 40u + i, 0.55, 0.95);
+                dStat = min(dStat, capsuleSdf(p, vec3(baseXY, -4.5), vec3(baseXY + tilt, 4.5), r));
+            }
+            uint nBeams = (arch == 1u) ? 4u : 3u;
+            for (uint j = 0u; j < nBeams; ++j) {
+                float z0 = wrange(s, 60u + j * 4u + 0u, -3.0, 3.0);
+                float z1 = (arch == 2u) ? z0 : wrange(s, 60u + j * 4u + 1u, -3.0, 3.0);
+                float y0 = wrange(s, 60u + j * 4u + 2u, -5.5, 5.5);
+                float x0 = wrange(s, 60u + j * 4u + 3u, -5.5, 5.5);
+                vec3 a = ((j & 1u) == 0u) ? vec3(-6.5, y0, z0) : vec3(x0, -6.5, z0);
+                vec3 b = ((j & 1u) == 0u) ? vec3( 6.5, y0, z1) : vec3(x0,  6.5, z1);
+                if (length(0.5 * (a + b)) > 1.8) {
+                    dStat = min(dStat, capsuleSdf(p, a, b, 0.55));
+                }
+            }
+        }
+    }
+
+    float dDyn = 1e6;
+    if (pc.world_stage >= 2u) {
+        for (int i = 0; i < 4; ++i) {
+            vec4 ast = dynAsteroid(i, t);
+            dDyn = min(dDyn, length(p - ast.xyz) - ast.w);
+        }
+    }
+    hitDyn = (dDyn < dStat) ? 1.0 : 0.0;
+    return min(dStat, dDyn);
+}
+
+vec3 sdfGrad3D(vec3 p, float t) {
+    const float e = 0.05;
+    float dummy;
+    vec3 g = vec3(
+        arenaSdf3D(p + vec3(e, 0.0, 0.0), t, dummy) - arenaSdf3D(p - vec3(e, 0.0, 0.0), t, dummy),
+        arenaSdf3D(p + vec3(0.0, e, 0.0), t, dummy) - arenaSdf3D(p - vec3(0.0, e, 0.0), t, dummy),
+        arenaSdf3D(p + vec3(0.0, 0.0, e), t, dummy) - arenaSdf3D(p - vec3(0.0, 0.0, e), t, dummy)
+    );
+    float l = length(g);
+    return (l > 1e-5) ? (g / l) : vec3(0.0, 0.0, 1.0);
+}
+
+void droneBasis(float yaw, float pitch, out vec3 fwd, out vec3 right, out vec3 up) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    fwd   = vec3(cp * cy, cp * sy, sp);
+    right = vec3(sy, -cy, 0.0);
+    up    = vec3(-sp * cy, -sp * sy, cp);
+}
+
+vec3 pickGoal3D(vec3 p, inout uint rng) {
+    uint start = nextRng(rng) % 10u;
+    for (uint k = 0u; k < 10u; ++k) {
+        vec3 cand = GOAL_SPOTS_3D[(start + k) % 10u];
+        if (length(cand - p) > 7.5 && abs(cand.z - p.z) > 1.8) return cand;
+    }
+    return GOAL_SPOTS_3D[start];
+}
+
+float evalStepReward3D(vec3 p, float yaw, float pitch, vec3 g, float t_next,
+                       float prevDist, float prevSdf, float prevCos,
+                       float cmdYaw, float cmdPitch, float cmdThr) {
+    float turnRate = 0.25 - 0.04 * cmdThr;
+    float nyaw   = yaw + turnRate * cmdYaw;
+    float npitch = 0.90 * cmdPitch;
+    float nv     = 0.30 + 0.08 * cmdThr;
+
+    vec3 fwd, right, up;
+    droneBasis(nyaw, npitch, fwd, right, up);
+    vec3 np = p + fwd * nv;
+
+    float hitDyn;
+    float nsdf = arenaSdf3D(np, t_next, hitDyn);
+    float crashed = (nsdf < 0.50) ? 1.0 : 0.0;
+
+    vec3 toG = g - np;
+    float ndist = length(toG);
+    float ncos  = (ndist > 1e-4) ? dot(fwd, toG / ndist) : 1.0;
+    float hitGoal = (ndist < 1.70) ? 1.0 : 0.0;
+
+    float sdfUrg   = smoothstep(2.05, 0.55, prevSdf);
+    float progress = clamp((prevDist - ndist) / 0.38, -1.0, 1.0);
+    float alignD   = clamp((ncos - prevCos) * 4.5, -1.0, 1.0);
+    float clearD   = clamp((nsdf - prevSdf) * 3.8, -1.0, 1.0);
+
+    float penDepth = max(0.50 - nsdf, 0.0);
+    float proxPen  = smoothstep(1.30, 0.50, nsdf);
+    float jewelerProx = (pc.world_stage >= 2u && nsdf < 0.65 && nsdf > 0.0) ? ((0.65 - nsdf) / 0.65) : 0.0;
+    float dynProx  = hitDyn * smoothstep(2.25, 0.50, nsdf);
+
+    return (1.0 - 0.72 * sdfUrg) * (2.25 * progress + 2.15 * alignD + 0.32 * ncos)
+         + (0.18 + 0.82 * sdfUrg) * (2.35 * clearD)
+         - 0.55 * proxPen
+         - 0.14 * jewelerProx * jewelerProx
+         - 1.15 * dynProx
+         + 6.50 * hitGoal
+         - (1.25 * (1.0 - hitDyn) + 2.60 * hitDyn) * crashed
+         - 6.00 * penDepth
+         - (0.14 + 0.24 * (1.0 - sdfUrg)) * cmdYaw * cmdYaw
+         - 0.14 * cmdPitch * cmdPitch;
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+    if (pc.eval_mode != 0u && aid != 0u) return;
+    uint base = aid * 32768u;
+    uint rng = Ag[aid].rng_state;
+
+    if (pc.phase == 0u) {
+        vec3 p = vec3(pc.start_x, pc.start_y, pc.start_z);
+        float yaw = pc.start_yaw + ((pc.eval_mode == 0u) ? (float(aid) * 0.3927) : 0.0);
+        float pitch = pc.start_pitch;
+        float t0 = float(pc.ep_id) * 1.57;
+        vec3 g = pickGoal3D(p, rng);
+
+        vec3 fwd, right, up;
+        droneBasis(yaw, pitch, fwd, right, up);
+        float dummy;
+
+        Ag[aid].px = p.x; Ag[aid].py = p.y; Ag[aid].pz = p.z;
+        Ag[aid].yaw = yaw; Ag[aid].pitch = pitch; Ag[aid].speed = 0.30;
+        Ag[aid].goal_x = g.x; Ag[aid].goal_y = g.y; Ag[aid].goal_z = g.z;
+        Ag[aid].sim_time = t0;
+        Ag[aid].prev_dist = length(g - p);
+        Ag[aid].prev_min_sdf = arenaSdf3D(p, t0, dummy);
+        Ag[aid].prev_cos_goal = dot(fwd, normalize(g - p));
+        Ag[aid].err_yaw = 0.0; Ag[aid].err_pitch = 0.0; Ag[aid].err_thr = 0.0;
+        Ag[aid].episode_step = 0u;
+        Ag[aid].eval_mode = pc.eval_mode;
+        Ag[aid].rng_state = rng;
+
+        Body[aid].pos_yaw  = vec4(p, yaw);
+        Body[aid].att_meta = vec4(pitch, 0.30, 0.0, 0.0);
+        Body[aid].emit0    = vec4(g, 1.0);
+        Body[aid].emit1    = vec4(0.0);
+        return;
+    }
+
+    if (pc.phase == 1u) {
+        vec3  p = vec3(Ag[aid].px, Ag[aid].py, Ag[aid].pz);
+        vec3  g_orig = vec3(Ag[aid].goal_x, Ag[aid].goal_y, Ag[aid].goal_z);
+        vec3  g = g_orig;
+        float yaw = Ag[aid].yaw, pitch = Ag[aid].pitch;
+        float t_next = Ag[aid].sim_time + DT_SIM;
+
+        float yawRaw   = 0.5 * (Motor[aid].axis[0] + Motor[aid].axis[1]);
+        float pitchRaw = 0.5 * (Motor[aid].axis[2] + Motor[aid].axis[3]);
+        float thrRaw   = 0.5 * (Motor[aid].axis[4] + Motor[aid].axis[5]);
+
+        float dY = 0.0, dP = 0.0, dT = 0.0;
+        if (pc.eval_mode == 0u) {
+            float eps = (aid < 2u) ? 0.0 : ((aid < 8u) ? (pc.eps_scale * 0.20) : (pc.eps_scale * 0.40));
+            float uY = randSym(rng), uP = randSym(rng), uT = randSym(rng);
+            dY = ((uY >= 0.0) ? (0.35 + 0.65 * uY) : (-0.35 + 0.65 * uY)) * eps;
+            dP = ((uP >= 0.0) ? (0.35 + 0.65 * uP) : (-0.35 + 0.65 * uP)) * eps;
+            dT = ((uT >= 0.0) ? (0.35 + 0.65 * uT) : (-0.35 + 0.65 * uT)) * eps;
+            if (yawRaw   + dY >  1.0 || yawRaw   + dY < -1.0) dY = -dY;
+            if (pitchRaw + dP >  1.0 || pitchRaw + dP < -1.0) dP = -dP;
+            if (thrRaw   + dT >  1.0 || thrRaw   + dT < -1.0) dT = -dT;
+        }
+
+        float cmdYaw   = clamp(yawRaw   + dY, -1.0, 1.0);
+        float cmdPitch = clamp(pitchRaw + dP, -1.0, 1.0);
+        float cmdThr   = clamp(thrRaw   + dT, -1.0, 1.0);
+        float actual_dY = cmdYaw   - yawRaw;
+        float actual_dP = cmdPitch - pitchRaw;
+        float actual_dT = cmdThr   - thrRaw;
+
+        float turnRate = 0.25 - 0.04 * cmdThr;
+        float nyaw   = yaw + turnRate * cmdYaw;
+        float npitch = 0.90 * cmdPitch;
+        float nv     = 0.30 + 0.08 * cmdThr;
+
+        vec3 fwd, right, up;
+        droneBasis(nyaw, npitch, fwd, right, up);
+        vec3 np = p + fwd * nv;
+
+        float hitDyn;
+        float nsdf = arenaSdf3D(np, t_next, hitDyn);
+        float r_real = evalStepReward3D(p, yaw, pitch, g_orig, t_next,
+                                        Ag[aid].prev_dist, Ag[aid].prev_min_sdf, Ag[aid].prev_cos_goal,
+                                        cmdYaw, cmdPitch, cmdThr);
+
+        float eventCode = 0.0;
+        if (nsdf < 0.50) {
+            eventCode = -1.0;
+            Ag[aid].collisions++;
+            if (hitDyn > 0.5) Ag[aid].dyn_collisions++;
+            vec3 grad = sdfGrad3D(np, t_next);
+            np += grad * (0.72 - nsdf);
+            np = clamp(np, vec3(-9.2, -9.2, -4.8), vec3(9.2, 9.2, 4.8));
+            nyaw   += ((randSym(rng) >= 0.0) ? 0.50 : -0.50);
+            npitch  = clamp(npitch * 0.5, -0.8, 0.8);
+            float dummy;
+            nsdf = arenaSdf3D(np, t_next, dummy);
+        }
+
+        float ndist = length(g - np);
+        if (ndist < 1.70) {
+            eventCode = 1.0;
+            Ag[aid].goals_hit++;
+            g = pickGoal3D(np, rng);
+            Ag[aid].goal_x = g.x; Ag[aid].goal_y = g.y; Ag[aid].goal_z = g.z;
+        }
+
+        float errY = 0.0, errP = 0.0, errT = 0.0;
+        if (pc.eval_mode == 0u && eventCode <= 0.5) {
+            float r_base = evalStepReward3D(p, yaw, pitch, g_orig, t_next, Ag[aid].prev_dist, Ag[aid].prev_min_sdf, Ag[aid].prev_cos_goal, yawRaw,   pitchRaw, thrRaw);
+            float r_y    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, Ag[aid].prev_dist, Ag[aid].prev_min_sdf, Ag[aid].prev_cos_goal, cmdYaw,   pitchRaw, thrRaw);
+            float r_p    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, Ag[aid].prev_dist, Ag[aid].prev_min_sdf, Ag[aid].prev_cos_goal, yawRaw,   cmdPitch, thrRaw);
+            float r_t    = evalStepReward3D(p, yaw, pitch, g_orig, t_next, Ag[aid].prev_dist, Ag[aid].prev_min_sdf, Ag[aid].prev_cos_goal, yawRaw,   pitchRaw, cmdThr);
+
+            float gY = (abs(actual_dY) > 0.03) ? ((r_y - r_base) / actual_dY) : 0.0;
+            float gP = (abs(actual_dP) > 0.03) ? ((r_p - r_base) / actual_dP) : 0.0;
+            float gT = (abs(actual_dT) > 0.03) ? ((r_t - r_base) / actual_dT) : 0.0;
+            errY = clamp(gY * 0.90, -1.8, 1.8);
+            errP = clamp(gP * 0.95, -1.8, 1.8);
+            errT = clamp(gT * 1.15, -1.8, 1.8);
+        }
+
+        Ag[aid].err_yaw   = errY;
+        Ag[aid].err_pitch = errP;
+        Ag[aid].err_thr   = errT;
+        Ag[aid].last_r    = r_real;
+        Ag[aid].last_td   = clamp((abs(errY) + abs(errP) + abs(errT)) / 3.0, 0.0, 2.0);
+        Ctrl[aid].reward  = r_real;
+        Ctrl[aid].pad0    = packHalf2x16(vec2(errY, errP));
+        Ctrl[aid].pad1    = packHalf2x16(vec2(errT, Ag[aid].last_td));
+        Ag[aid].reward_accum  += r_real;
+        Ag[aid].dist_accum    += ndist;
+        Ag[aid].min_sdf_accum += nsdf;
+
+        Ag[aid].next_px = np.x; Ag[aid].next_py = np.y; Ag[aid].next_pz = np.z;
+        Ag[aid].next_yaw = nyaw; Ag[aid].next_pitch = npitch; Ag[aid].next_speed = nv;
+
+        if (pc.eval_mode != 0u && Ag[aid].traj_count < 1024u) {
+            uint evBits = (eventCode > 0.5) ? 16u : ((eventCode < -0.5) ? ((hitDyn > 0.5) ? 48u : 32u) : 0u);
+            Traj[Ag[aid].traj_count] = vec4(np.x, np.y, np.z, float((pc.ep_id & 3u) | evBits));
+            Ag[aid].traj_count++;
+        }
+
+        Ag[aid].rng_state = rng;
+        return;
+    }
+
+    if (pc.phase == 2u) {
+        Ag[aid].px = Ag[aid].next_px; Ag[aid].py = Ag[aid].next_py; Ag[aid].pz = Ag[aid].next_pz;
+        Ag[aid].yaw = Ag[aid].next_yaw; Ag[aid].pitch = Ag[aid].next_pitch; Ag[aid].speed = Ag[aid].next_speed;
+        Ag[aid].sim_time += DT_SIM;
+
+        vec3 p = vec3(Ag[aid].px, Ag[aid].py, Ag[aid].pz);
+        vec3 g = vec3(Ag[aid].goal_x, Ag[aid].goal_y, Ag[aid].goal_z);
+        vec3 fwd, right, up;
+        droneBasis(Ag[aid].yaw, Ag[aid].pitch, fwd, right, up);
+        float dummy;
+
+        Ag[aid].prev_dist     = length(g - p);
+        Ag[aid].prev_min_sdf  = arenaSdf3D(p, Ag[aid].sim_time, dummy);
+        Ag[aid].prev_cos_goal = (Ag[aid].prev_dist > 1e-4) ? dot(fwd, (g - p) / Ag[aid].prev_dist) : 1.0;
+
+        Ag[aid].steps_done++;
+        Ag[aid].episode_step++;
+
+        Body[aid].pos_yaw  = vec4(p, Ag[aid].yaw);
+        Body[aid].att_meta = vec4(Ag[aid].pitch, Ag[aid].speed, 0.0, 0.0);
+        Body[aid].emit0    = vec4(g, 1.0);
+    }
+}

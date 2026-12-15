@@ -5,3 +5,4 @@ prism-neuro-vox
 logs/*.csv
 logs/*.log
 .DS_Store
+eco_colony/

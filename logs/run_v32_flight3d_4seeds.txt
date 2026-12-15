@@ -1,0 +1,64 @@
+=== SEED 101 ===
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=192 (DynAst=5) | AvgReward=-1.749 | AvgClr=1.18
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=54(S:49,D: 5) | Path3D= 72.8 | ZSpan= 0.3 | Vol3D=    91 | Slalom= 7 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=58(S:58,D: 0) | Path3D= 71.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom=14 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=49(S:49,D: 0) | Path3D= 73.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=31(S:31,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=8 | Cols=40 (DynAst=18) | AvgReward=+0.237 | AvgClr=1.47
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols=16(S: 5,D:11) | Path3D= 77.2 | ZSpan= 5.9 | Vol3D=  1506 | Slalom= 7 | -> 3D_DRIFTER
+  ep1: Goals= 1 | Cols= 3(S: 3,D: 0) | Path3D= 78.0 | ZSpan= 4.6 | Vol3D=  1219 | Slalom=32 | -> 3D_NAVIGATOR
+  ep2: Goals= 2 | Cols=15(S:11,D: 4) | Path3D= 79.0 | ZSpan= 6.0 | Vol3D=  1394 | Slalom= 0 | -> 3D_NAVIGATOR
+  ep3: Goals= 4 | Cols= 6(S: 3,D: 3) | Path3D= 80.6 | ZSpan= 5.2 | Vol3D=  1478 | Slalom= 0 | -> 3D_ACE_PILOT
+[TOPOLOGY STAGE1] Layers X4..X9: [9 | 46, 61, 77, 79 | 6] | Axons(to_in=190, internal=304) | RelayBias(0:80, +:31, mid:60, deep:92)
+[VERIFY STAGE1] Active=278 (stats=278) | LongAxons=494 | NaN/Inf=0 | 100% PASS
+[V30 SUMMARY] seed=101 | Base(G=0,C=192,Dyn=5) -> Trained3D(G=8,C=40,Dyn=18,R=+0.237,Clr=1.47) | Active=278 | GPU=4973.3 ms (0.486 ms/pstep)
+=== SEED 202 ===
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=158 (DynAst=4) | AvgReward=-1.456 | AvgClr=1.15
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=29(S:29,D: 0) | Path3D= 73.9 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=40(S:36,D: 4) | Path3D= 73.5 | ZSpan= 1.2 | Vol3D=   442 | Slalom=14 | -> WALL_GRINDER
+  ep2: Goals= 0 | Cols=62(S:62,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=27(S:27,D: 0) | Path3D= 74.1 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=3 | Cols=56 (DynAst=10) | AvgReward=-0.308 | AvgClr=1.31
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=11(S: 9,D: 2) | Path3D= 82.1 | ZSpan= 2.1 | Vol3D=   305 | Slalom=52 | -> 3D_DRIFTER
+  ep1: Goals= 1 | Cols= 5(S: 4,D: 1) | Path3D= 85.4 | ZSpan= 6.9 | Vol3D=  1780 | Slalom= 0 | -> 3D_NAVIGATOR
+  ep2: Goals= 0 | Cols=16(S:16,D: 0) | Path3D= 82.6 | ZSpan= 2.4 | Vol3D=   541 | Slalom=27 | -> 3D_DRIFTER
+  ep3: Goals= 2 | Cols=24(S:17,D: 7) | Path3D= 86.7 | ZSpan= 5.8 | Vol3D=   840 | Slalom= 5 | -> WALL_GRINDER
+[TOPOLOGY STAGE1] Layers X4..X9: [9 | 45, 57, 80, 80 | 6] | Axons(to_in=179, internal=316) | RelayBias(0:65, +:34, mid:70, deep:93)
+[VERIFY STAGE1] Active=277 (stats=277) | LongAxons=495 | NaN/Inf=0 | 100% PASS
+[V30 SUMMARY] seed=202 | Base(G=0,C=158,Dyn=4) -> Trained3D(G=3,C=56,Dyn=10,R=-0.308,Clr=1.31) | Active=277 | GPU=4895.8 ms (0.478 ms/pstep)
+=== SEED 303 ===
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=177 (DynAst=4) | AvgReward=-1.708 | AvgClr=1.14
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=32(S:28,D: 4) | Path3D= 72.3 | ZSpan= 0.4 | Vol3D=   104 | Slalom= 4 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=68(S:68,D: 0) | Path3D= 73.9 | ZSpan= 0.0 | Vol3D=     0 | Slalom=11 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=43(S:43,D: 0) | Path3D= 73.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=34(S:34,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=5 | Cols=38 (DynAst=10) | AvgReward=-0.054 | AvgClr=1.32
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols= 3(S: 3,D: 0) | Path3D= 80.2 | ZSpan= 7.0 | Vol3D=  1712 | Slalom=22 | -> 3D_NAVIGATOR
+  ep1: Goals= 0 | Cols=16(S:10,D: 6) | Path3D= 73.7 | ZSpan= 5.9 | Vol3D=   485 | Slalom= 0 | -> 3D_DRIFTER
+  ep2: Goals= 1 | Cols=12(S:10,D: 2) | Path3D= 75.6 | ZSpan= 7.1 | Vol3D=   870 | Slalom=12 | -> 3D_NAVIGATOR
+  ep3: Goals= 3 | Cols= 7(S: 5,D: 2) | Path3D= 79.6 | ZSpan= 6.0 | Vol3D=  1702 | Slalom= 0 | -> 3D_ACE_PILOT
+[TOPOLOGY STAGE1] Layers X4..X9: [9 | 47, 65, 78, 79 | 6] | Axons(to_in=181, internal=322) | RelayBias(0:45, +:14, mid:44, deep:166)
+[VERIFY STAGE1] Active=284 (stats=284) | LongAxons=503 | NaN/Inf=0 | 100% PASS
+[V30 SUMMARY] seed=303 | Base(G=0,C=177,Dyn=4) -> Trained3D(G=5,C=38,Dyn=10,R=-0.054,Clr=1.32) | Active=284 | GPU=4938.2 ms (0.482 ms/pstep)
+=== SEED 404 ===
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=200 (DynAst=2) | AvgReward=-1.836 | AvgClr=1.15
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=49(S:49,D: 0) | Path3D= 73.6 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=62(S:60,D: 2) | Path3D= 73.5 | ZSpan= 0.7 | Vol3D=   229 | Slalom=17 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=25(S:25,D: 0) | Path3D= 73.9 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=64(S:64,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=2 | Cols=41 (DynAst=21) | AvgReward=-0.110 | AvgClr=1.50
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols= 5(S: 3,D: 2) | Path3D= 68.8 | ZSpan= 7.0 | Vol3D=  1413 | Slalom= 5 | -> 3D_NAVIGATOR
+  ep1: Goals= 0 | Cols=14(S: 7,D: 7) | Path3D= 76.3 | ZSpan= 4.8 | Vol3D=   471 | Slalom= 0 | -> 3D_DRIFTER
+  ep2: Goals= 1 | Cols= 7(S: 0,D: 7) | Path3D= 77.1 | ZSpan= 6.4 | Vol3D=  1368 | Slalom= 8 | -> 3D_NAVIGATOR
+  ep3: Goals= 0 | Cols=15(S:10,D: 5) | Path3D= 72.9 | ZSpan= 6.4 | Vol3D=  1362 | Slalom=39 | -> 3D_DRIFTER
+[TOPOLOGY STAGE1] Layers X4..X9: [9 | 46, 64, 79, 80 | 6] | Axons(to_in=195, internal=307) | RelayBias(0:56, +:33, mid:55, deep:125)
+[VERIFY STAGE1] Active=284 (stats=284) | LongAxons=502 | NaN/Inf=0 | 100% PASS
+[V30 SUMMARY] seed=404 | Base(G=0,C=200,Dyn=2) -> Trained3D(G=2,C=41,Dyn=21,R=-0.110,Clr=1.50) | Active=284 | GPU=4795.0 ms (0.468 ms/pstep)

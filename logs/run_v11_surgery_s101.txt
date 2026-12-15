@@ -1,0 +1,43 @@
+[PRISM-NEURO-VOX v1.1 SURGERY] GPU: AMD Radeon R7 M360 (RADV ICELAND) (type=2, tsPeriod=37.04 ns) | seed=101 | max=300 | lesion=35%(focal)
+[PROBE 1_PARITY3] FIRST 8/8 HIT at +7680 steps (799.36 GPU ms) | Frozen_MAE=0.4976 | Active=300 | MYELINATED
+[STAGE1_HEALTHY] Task=3-BIT PARITY (8 octants) | Weights & topology 100% locked (Pass 1 only, 16 ticks/pat):
+  pat(-1,-1,-1) -> out=-0.1046 [+0.53 -0.13 -0.25 -0.56] | tgt=-0.8 | OK
+  pat(+1,-1,-1) -> out=+0.3753 [+0.21 +0.60 +0.47 +0.21] | tgt=+0.8 | OK
+  pat(-1,+1,-1) -> out=+0.4330 [+0.38 +0.61 +0.34 +0.40] | tgt=+0.8 | OK
+  pat(+1,+1,-1) -> out=-0.5306 [-0.78 -0.39 -0.60 -0.36] | tgt=-0.8 | OK
+  pat(-1,-1,+1) -> out=+0.2277 [+0.05 +0.12 +0.26 +0.48] | tgt=+0.8 | OK
+  pat(+1,-1,+1) -> out=-0.2469 [-0.11 -0.68 +0.36 -0.55] | tgt=-0.8 | OK
+  pat(-1,+1,+1) -> out=-0.1636 [+0.21 -0.34 -0.45 -0.07] | tgt=-0.8 | OK
+  pat(+1,+1,+1) -> out=+0.3378 [+0.65 +0.09 +0.23 +0.38] | tgt=+0.8 | OK
+[STAGE1_HEALTHY SUMMARY] Accuracy=8/8 | Frozen_MAE=0.4976
+[TOPOLOGY STAGE1] Layers X4..X9: [6 | 62, 76, 75, 77 | 4] | Axons(to_in=164, internal=303) | RelayBias(0:118, +0.85:1, -0.85:125, Octant-1.85:46)
+[VERIFY STAGE1] Active=300 (stats=300) | LongAxons=467 | BrakeHits=0 | NaN/Inf=0 | 100% PASS
+[RENDER 1080P] SAVED -> logs/pictures/v11_surgery_s101_1_healthy.png (1920x1080, yaw=-26.0, pitch=22.0) | GPU=10.18 ms | Active=300
+[LESION] Mode=FOCAL_STROKE | Ablated=102/290 relays (35.2%) -> Centroid O(0) | Crater X5..X8=[21,30,29,22] | ActiveNow=198
+[POST_LESION_PARITY3] Task=3-BIT PARITY (8 octants) | Weights & topology 100% locked (Pass 1 only, 16 ticks/pat):
+  pat(-1,-1,-1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=-0.8 | MISS
+  pat(+1,-1,-1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=+0.8 | OK
+  pat(-1,+1,-1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=+0.8 | OK
+  pat(+1,+1,-1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=-0.8 | MISS
+  pat(-1,-1,+1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=+0.8 | OK
+  pat(+1,-1,+1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=-0.8 | MISS
+  pat(-1,+1,+1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=-0.8 | MISS
+  pat(+1,+1,+1) -> out=+0.3771 [+0.21 +0.67 +0.23 +0.40] | tgt=+0.8 | OK
+[POST_LESION_PARITY3 SUMMARY] Accuracy=4/8 | Frozen_MAE=0.8000
+[RENDER 1080P] SAVED -> logs/pictures/v11_surgery_s101_2_crater.png (1920x1080, yaw=-26.0, pitch=22.0) | GPU=9.89 ms | Active=198
+[PROBE 2_RECOVER] FIRST 8/8 HIT at +8704 steps (907.69 GPU ms) | Frozen_MAE=0.5316 | Active=233 | MYELINATED
+[STAGE2_HEALED] Task=3-BIT PARITY (8 octants) | Weights & topology 100% locked (Pass 1 only, 16 ticks/pat):
+  pat(-1,-1,-1) -> out=-0.2366 [-0.67 +0.37 -0.58 -0.07] | tgt=-0.8 | OK
+  pat(+1,-1,-1) -> out=+0.0919 [+0.25 +0.03 -0.39 +0.48] | tgt=+0.8 | OK
+  pat(-1,+1,-1) -> out=+0.2688 [+0.25 +0.13 +0.17 +0.53] | tgt=+0.8 | OK
+  pat(+1,+1,-1) -> out=-0.3006 [-0.07 -0.19 -0.12 -0.82] | tgt=-0.8 | OK
+  pat(-1,-1,+1) -> out=+0.5258 [+0.38 +0.70 +0.57 +0.45] | tgt=+0.8 | OK
+  pat(+1,-1,+1) -> out=-0.1566 [-0.81 +0.13 +0.17 -0.12] | tgt=-0.8 | OK
+  pat(-1,+1,+1) -> out=-0.3189 [-0.07 -0.44 -0.26 -0.51] | tgt=-0.8 | OK
+  pat(+1,+1,+1) -> out=+0.2479 [+0.38 +0.18 +0.17 +0.26] | tgt=+0.8 | OK
+[STAGE2_HEALED SUMMARY] Accuracy=8/8 | Frozen_MAE=0.5316
+[TOPOLOGY STAGE2] Layers X4..X9: [6 | 41, 57, 70, 55 | 4] | Axons(to_in=163, internal=241) | RelayBias(0:88, +0.85:0, -0.85:110, Octant-1.85:25) | CraterRefilled=88/102 (86.3%)
+[VERIFY STAGE2] Active=233 (stats=233) | LongAxons=404 | BrakeHits=0 | NaN/Inf=0 | 100% PASS
+[RENDER 1080P] SAVED -> logs/pictures/v11_surgery_s101_3_healed.png (1920x1080, yaw=-26.0, pitch=22.0) | GPU=10.03 ms | Active=233
+[TURNTABLE 1080P] Rendered 36 frames (logs/pictures/v11_surgery_s101_spin_000..035.png) | TotalGPU=365.39 ms (10.15 ms/frame, 98.5 FPS)
+[V11 SUMMARY] seed=101 | S1=8/8(0.498, @7680 st/799.4 ms) | PostStroke=4/8(0.800, -102) | S2_Healed=8/8(0.532, 8/8@+8704 st/907.7 ms) | Active=233

@@ -1,0 +1,75 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform WorldLitPC {
+    uint stage;
+    uint world_seed;
+    uint glyph_id; // 0=O, 1=X, 2=L, 3=T
+} pc;
+
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
+    vec3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+float sdGlyph(vec3 p, uint gid) {
+    if (gid == 0u) {
+        // O: Hollow ring in XZ plane (~3.2 x 3.2 x 1.2)
+        return length(vec2(length(p.xz) - 1.22, p.y)) - 0.40;
+    } else if (gid == 1u) {
+        // X: Solid diagonal cross in XZ plane
+        float d1 = sdCapsule(p, vec3(-1.25, 0.0, -1.25), vec3( 1.25, 0.0,  1.25), 0.40);
+        float d2 = sdCapsule(p, vec3(-1.25, 0.0,  1.25), vec3( 1.25, 0.0, -1.25), 0.40);
+        return min(d1, d2);
+    } else if (gid == 2u) {
+        // L: Asymmetric left vertical bar + bottom bar
+        float dv = sdCapsule(p, vec3(-1.10, 0.0, -1.25), vec3(-1.10, 0.0, 1.25), 0.40);
+        float dh = sdCapsule(p, vec3(-1.10, 0.0, -1.25), vec3( 1.25, 0.0, -1.25), 0.40);
+        return min(dv, dh);
+    } else {
+        // T: Center vertical stem + wide top crossbar
+        float dv = sdCapsule(p, vec3(0.0, 0.0, -1.25), vec3(0.0, 0.0, 1.25), 0.40);
+        float dh = sdCapsule(p, vec3(-1.45, 0.0, 1.25), vec3(1.45, 0.0, 1.25), 0.40);
+        return min(dv, dh);
+    }
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (x >= 32u || y >= 32u || z >= 16u) return;
+
+    uint idx = x + (y << 5u) + (z << 10u);
+    vec3 p = vec3(
+        (float(x) / 31.0) * 20.0 - 10.0,
+        (float(y) / 31.0) * 20.0 - 10.0,
+        (float(z) / 15.0) * 11.0 - 5.5
+    );
+
+    float dBox = min(min(7.8 - abs(p.x), 7.8 - abs(p.y)), 4.8 - abs(p.z));
+
+    vec3 q = p - vec3(0.0, -1.8, 0.0);
+    if (pc.stage >= 1u) {
+        uint h = pc.world_seed * 747796405u + 2891336453u;
+        float ang = (float(h & 0xFFFFu) / 65535.0 - 0.5) * 0.28; // +-0.14 rad
+        float ca = cos(ang), sa = sin(ang);
+        q = vec3(ca * q.x + sa * q.y, -sa * q.x + ca * q.y, q.z);
+    }
+    float dSolid = min(dBox, sdGlyph(q, pc.glyph_id));
+
+    // Symmetric Neutral Portals on the FAR wall (ZERO hint of which portal matches!)
+    float dP0 = length(p - vec3(-3.4, 3.6,  0.0));
+    float dP1 = length(p - vec3( 3.4, 3.6,  0.0));
+    float dP2 = length(p - vec3( 0.0, 3.6,  3.4));
+    float dP3 = length(p - vec3( 0.0, 3.6, -3.4));
+
+    float fField = max(exp(-0.36 * dP0), exp(-0.36 * dP1));
+    if (pc.stage >= 1u) fField = max(fField, exp(-0.36 * dP2));
+    if (pc.stage >= 2u) fField = max(fField, exp(-0.36 * dP3));
+
+    WorldPack[idx] = packHalf2x16(vec2(clamp(dSolid, -8.0, 12.0), fField));
+}

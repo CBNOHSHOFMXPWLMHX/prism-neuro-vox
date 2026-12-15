@@ -1,0 +1,378 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+
+#include "prism_io_bus.glsl"
+
+// gl_WorkGroupID.x = agent index (0..15), gl_WorkGroupID.y = block index (0..3)
+// 256 threads sweep <= 1,024 nodes across all 5 subticks completely inside 10 KB LDS!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct PrismSubBlock {
+    vec4  centroid0;
+    vec4  centroid1;
+    vec4  var0;
+    vec4  var1;
+    uvec4 slice_offset0;
+    uvec4 slice_offset1;
+    uint  neuron_offset;
+    uint  neuron_count;
+    uint  edge_offset;
+    uint  edge_count;
+    uint  epoch_born;
+    uint  use_counter;
+    uint  out_mask;
+    uint  block_flags;
+};
+
+struct PrismSubNode {
+    uint  w_local_packed;
+    uint  flags_role;
+    uint  seed_hash;
+    uint  layout_meta;
+    uint  src_pack[5];
+    uint  extra_meta;
+    float bias_exact;
+    float tau_exact;
+};
+
+struct PrismCtrlIndirect {
+    vec4  thalamus_w;
+    uint  dream_cmd[3];
+    uint  active_mode;
+    uint  sleep_cmd[3];
+    uint  neuromod_s8x4;
+    uint  aux_cmd[3];
+    uint  feature_flags;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SubBlocks { PrismSubBlock     blocks[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SubNodes  { PrismSubNode      nodes[];  };
+layout(std430, set = 0, binding = 2) readonly buffer CtrlBuf   { PrismCtrlIndirect ctrl;     };
+layout(std430, set = 0, binding = 3) buffer SubHotBuf          { uint              sub_hot[]; };
+layout(std430, set = 0, binding = 4) buffer SubMemBuf          { float             sub_mem[]; };
+layout(std430, set = 0, binding = 5) buffer SubOutBuf          { float             sub_out[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer BufHotA  { uint              HotA[];    };
+layout(std430, set = 0, binding = 7) writeonly buffer BufHotB  { uint              HotB[];    };
+
+layout(push_constant) uniform SubPC {
+    uint total_nodes_stride;
+    uint write_motors; // 1 = pure Subcortex (0 bricks), 2 = hybrid (write Motor when phase < 2 && !gest)
+    uint scatter_hot;  // 1 = scatter s_hot_b into HotA/HotB for live Neocortex readers
+    uint is_gest;      // 1 = gestation mode active
+} pc;
+
+shared uint  s_hot_a[1024];
+shared uint  s_hot_b[1024];
+shared uint  s_phase[512];
+shared float s_mv[6];
+
+float fastTanh(float x) {
+    float xc = clamp(x, -3.0, 3.0);
+    float x2 = xc * xc;
+    return xc * (27.0 + x2) / (27.0 + 9.0 * x2);
+}
+
+float fastExpNeg(float x) {
+    float t = 1.0 + x * 0.25;
+    float t2 = t * t;
+    return 1.0 / (t2 * t2);
+}
+
+float fastLog2Ratio(float num, float den) {
+    num = max(num, 1e-6);
+    den = max(den, 1e-6);
+    float res = float(int(floatBitsToUint(num)) - int(floatBitsToUint(den))) * 1.1920929e-7;
+    return (isnan(res) || isinf(res)) ? 0.0 : clamp(res, -32.0, 32.0);
+}
+
+float ternaryAddFast(uint packed, int slot, float val, uint flipBit) {
+    uint code = bitfieldExtract(packed, slot * 2, 2);
+    uint mask = (code != 0u) ? 0xFFFFFFFFu : 0u;
+    uint signXor = ((code == 2u) ? 0x80000000u : 0u) ^ (flipBit << 31u);
+    return uintBitsToFloat((floatBitsToUint(val) ^ signXor) & mask);
+}
+
+vec3 eyeRayDir(float yaw, float pitch, uint packedGene) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    vec3 fwd   = vec3(cp * cy, cp * sy, sp);
+    vec3 right = vec3(sy, -cy, 0.0);
+    vec3 up    = vec3(-sp * cy, -sp * sy, cp);
+
+    float az = (float(bitfieldExtract(int(packedGene), 0, 8)) / 127.0) * 2.35;
+    float el = (float(bitfieldExtract(int(packedGene), 8, 8)) / 127.0) * 1.25;
+    float ce = cos(el), se = sin(el);
+    return normalize(fwd * (ce * cos(az)) + right * (ce * sin(az)) + up * se);
+}
+
+float evalEyeStim(uint aid, uint packedGene) {
+    vec3 p    = Body[aid].pos_yaw.xyz;
+    vec3 rDir = eyeRayDir(Body[aid].pos_yaw.w, Body[aid].att_meta.x, packedGene);
+    float t = 0.45, hitT = 14.0;
+    float posPeak = 0.0, negPeak = 0.0;
+    for (int st = 0; st < 6; ++st) {
+        vec3 q = p + rDir * t;
+        float boxD = min(min(10.0 - abs(q.x), 10.0 - abs(q.y)), 5.5 - abs(q.z));
+        float dSolid = boxD;
+        if (boxD > 0.0) {
+            ivec3 cc = ivec3(
+                clamp((q.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+            );
+            vec2 w = unpackHalf2x16(WorldPack[uint(cc.x) + (uint(cc.y) << 5u) + (uint(cc.z) << 10u)]);
+            posPeak = max(posPeak, max(w.y, 0.0));
+            negPeak = min(negPeak, min(w.y, 0.0));
+            dSolid = min(boxD, w.x);
+        }
+        if (dSolid < 0.10) { hitT = t; break; }
+        t += max(dSolid, 0.25);
+        if (t >= 14.0) break;
+    }
+
+    float fHere = 0.0;
+    float boxH  = min(min(10.0 - abs(p.x), 10.0 - abs(p.y)), 5.5 - abs(p.z));
+    if (boxH > 0.0) {
+        ivec3 hc = ivec3(
+            clamp((p.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((p.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((p.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+        );
+        fHere = max(unpackHalf2x16(WorldPack[uint(hc.x) + (uint(hc.y) << 5u) + (uint(hc.z) << 10u)]).y, 0.0);
+    }
+
+    float fEnd = 0.002;
+    float tEnd = min(hitT, 4.0);
+    vec3  pEnd = p + rDir * tEnd;
+    bool  hasPosEmitter = false;
+
+    vec4 em0 = Body[aid].emit0;
+    if (em0.w > 1e-4) {
+        hasPosEmitter = true;
+        vec3  toSrc0 = em0.xyz - p;
+        fHere        = max(fHere, em0.w * fastExpNeg(0.20 * length(toSrc0)));
+        float tProj0 = clamp(dot(toSrc0, rDir), 0.45, hitT);
+        posPeak      = max(posPeak, em0.w * fastExpNeg(0.20 * length((p + rDir * tProj0) - em0.xyz)));
+        fEnd         = max(fEnd,    em0.w * fastExpNeg(0.20 * length(pEnd - em0.xyz)));
+    } else if (em0.w < -1e-4) {
+        vec3  toN0 = em0.xyz - p;
+        float tPN0 = clamp(dot(toN0, rDir), 0.45, hitT);
+        vec3  dN0  = (p + rDir * tPN0) - em0.xyz;
+        negPeak    = min(negPeak, -abs(em0.w) / (1.0 + 0.38 * dot(dN0, dN0)));
+    }
+
+    vec4 em1 = Body[aid].emit1;
+    if (em1.w > 1e-4) {
+        hasPosEmitter = true;
+        vec3  toSrc1 = em1.xyz - p;
+        fHere        = max(fHere, em1.w * fastExpNeg(0.20 * length(toSrc1)));
+        float tProj1 = clamp(dot(toSrc1, rDir), 0.45, hitT);
+        posPeak      = max(posPeak, em1.w * fastExpNeg(0.20 * length((p + rDir * tProj1) - em1.xyz)));
+        fEnd         = max(fEnd,    em1.w * fastExpNeg(0.20 * length(pEnd - em1.xyz)));
+    } else if (em1.w < -1e-4) {
+        vec3  toN1 = em1.xyz - p;
+        float tPN1 = clamp(dot(toN1, rDir), 0.45, hitT);
+        vec3  dN1  = (p + rDir * tPN1) - em1.xyz;
+        negPeak    = min(negPeak, -abs(em1.w) / (1.0 + 0.38 * dot(dN1, dN1)));
+    }
+
+    float fFloor = max(fHere, 0.005);
+    float posContrast;
+    if (posPeak > fFloor * 1.01)      posContrast = fastTanh(0.866 * fastLog2Ratio(posPeak, fFloor));
+    else if (hasPosEmitter)           posContrast = fastTanh(0.866 * fastLog2Ratio(fEnd, fFloor));
+    else                              posContrast = fastTanh(0.866 * fastLog2Ratio(max(posPeak, 0.002), fFloor));
+
+    float dynWarn = clamp(-negPeak, 0.0, 1.0);
+    float geom    = (hitT < 3.6) ? clamp((3.6 - hitT) / 3.2, 0.0, 1.0) : 0.0;
+    float spatial = max(geom, 0.90 * dynWarn);
+    float tuneAng = 0.15 + (float(bitfieldExtract(packedGene, 18, 6)) / 63.0) * 1.27;
+    float stim    = clamp(0.90 * cos(tuneAng) * (-spatial) + 1.15 * sin(tuneAng) * posContrast, -1.0, 1.0);
+    return (isnan(stim) || isinf(stim)) ? 0.0 : stim;
+}
+
+uint unpackSrc(PrismSubNode nd, int slot) {
+    uint w = nd.src_pack[slot >> 1];
+    return ((slot & 1) == 0) ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+float readLdsHot(uint local_id, bool use_b) {
+    if (local_id >= 1024u) return 0.0;
+    return unpackHalf2x16(use_b ? s_hot_b[local_id] : s_hot_a[local_id]).x;
+}
+
+void main() {
+    uint aid    = gl_WorkGroupID.x;
+    uint blk_id = gl_WorkGroupID.y;
+    uint lid    = gl_LocalInvocationID.x;
+
+    float gate_w = ctrl.thalamus_w[blk_id];
+    if (gate_w <= 1e-5) {
+        if (lid < 16u) sub_out[aid * 64u + blk_id * 16u + lid] = 0.0;
+        return;
+    }
+
+    PrismSubBlock blk = blocks[blk_id];
+    uint n_base = blk.neuron_offset;
+    uint n_cnt  = min(blk.neuron_count, 1024u);
+    uint st_off = aid * pc.total_nodes_stride + n_base;
+
+    // 1. Load previous step Hot state into LDS (1 coalesced pass!)
+    for (uint i = lid; i < n_cnt; i += 256u) {
+        s_hot_a[i] = sub_hot[st_off + i];
+    }
+    if (lid < 16u) sub_out[aid * 64u + blk_id * 16u + lid] = 0.0;
+    if (lid < 6u) s_mv[lid] = 0.0;
+    barrier();
+
+    // 2. Run ALL 5 synchronous subticks completely inside on-chip LDS!
+    for (uint sub = 0u; sub < 5u; ++sub) {
+        bool in_is_b = ((sub & 1u) != 0u);
+
+        for (uint b = lid; b < 512u; b += 256u) s_phase[b] = 0u;
+        barrier();
+
+        // Populate exact per-brick AssocHub phase mask
+        for (uint i = lid; i < n_cnt; i += 256u) {
+            PrismSubNode nd = nodes[n_base + i];
+            uint role = nd.flags_role & 3u;
+            if (role == 1u && (nd.seed_hash & 15u) == 0u) {
+                float cur_a = readLdsHot(i, in_is_b);
+                if (cur_a > 0.30) {
+                    uint bid = nd.layout_meta & 511u;
+                    uint bl3 = (nd.layout_meta >> 9u) & 7u;
+                    atomicOr(s_phase[bid], 1u << bl3);
+                }
+            }
+        }
+        barrier();
+
+        for (uint i = lid; i < n_cnt; i += 256u) {
+            PrismSubNode nd = nodes[n_base + i];
+            uint role = nd.flags_role & 3u;
+            uint packedOut = 0u;
+
+            if (role == 2u) {
+                if (sub == 0u) {
+                    float stim = evalEyeStim(aid, nd.w_local_packed);
+                    packedOut  = packHalf2x16(vec2(stim, 0.0));
+                } else {
+                    packedOut = in_is_b ? s_hot_b[i] : s_hot_a[i];
+                }
+            } else {
+                uint bid        = nd.layout_meta & 511u;
+                uint x_layer    = (nd.layout_meta >> 12u) & 31u;
+                uint out_axis   = (nd.layout_meta >> 17u) & 15u;
+                bool col1_blend = ((nd.layout_meta >> 21u) & 1u) != 0u;
+                uint col1_mask  = (nd.layout_meta >> 22u) & 0x3FFu;
+                bool isAssocHub = (role == 1u && (nd.seed_hash & 15u) == 0u);
+
+                float a0  = readLdsHot(unpackSrc(nd, 0), in_is_b);
+                float a1  = readLdsHot(unpackSrc(nd, 1), in_is_b);
+                float a2  = readLdsHot(unpackSrc(nd, 2), in_is_b);
+                float a3  = readLdsHot(unpackSrc(nd, 3), in_is_b);
+                float a4  = readLdsHot(unpackSrc(nd, 4), in_is_b);
+                float a5  = readLdsHot(unpackSrc(nd, 5), in_is_b);
+                float ax0 = readLdsHot(unpackSrc(nd, 6), in_is_b);
+                float ax1 = readLdsHot(unpackSrc(nd, 7), in_is_b);
+
+                if (isAssocHub || x_layer == 7u) {
+                    float h0 = 0.5 * ((a1 + a2) + (a3 + a4));
+                    float h1 = 0.5 * ((a1 - a2) + (a3 - a4));
+                    float h2 = 0.5 * ((a1 + a2) - (a3 + a4));
+                    float h3 = 0.5 * ((a1 - a2) - (a3 - a4));
+                    a1 = h0; a2 = h1; a3 = h2; a4 = h3;
+                }
+
+                uint  pMask = (role == 1u && !isAssocHub) ? s_phase[bid] : 0u;
+                float total = 0.0;
+
+                if (role == 3u && col1_blend) {
+                    float core_sum = nd.bias_exact;
+                    float col_sum  = 0.0;
+                    float vals[8]  = float[8](a0, a1, a2, a3, a4, a5, ax0, ax1);
+                    for (int k = 0; k < 8; ++k) {
+                        float tv = ternaryAddFast(nd.w_local_packed, k, vals[k], 0u);
+                        if (((col1_mask >> uint(k)) & 1u) != 0u) col_sum  += tv;
+                        else                                     core_sum += tv;
+                    }
+                    uint r0 = unpackSrc(nd, 8);
+                    uint r1 = unpackSrc(nd, 9);
+                    if (r0 < 1024u) col_sum += ternaryAddFast(nd.w_local_packed, 8, readLdsHot(r0, in_is_b), 0u);
+                    if (r1 < 1024u) col_sum += ternaryAddFast(nd.w_local_packed, 9, readLdsHot(r1, in_is_b), 0u);
+                    total = core_sum + 1.45 * col_sum;
+                } else {
+                    float seqSum = nd.bias_exact;
+                    seqSum += ternaryAddFast(nd.w_local_packed, 0, a0,  (pMask >> 0u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 1, a1,  (pMask >> 1u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 2, a2,  (pMask >> 2u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 3, a3,  (pMask >> 3u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 4, a4,  (pMask >> 4u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 5, a5,  (pMask >> 5u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 6, ax0, (pMask >> 6u) & 1u);
+                    seqSum += ternaryAddFast(nd.w_local_packed, 7, ax1, (pMask >> 7u) & 1u);
+                    if (isAssocHub) seqSum += 2.0 * ax0 * ax1;
+                    total = seqSum;
+                }
+
+                uint  memMode = (role == 1u && x_layer >= 9u && x_layer <= 11u)
+                              ? bitfieldExtract(nd.w_local_packed, 24, 2) : 0u;
+                float memEcho = (memMode > 0u) ? sub_mem[st_off + i] : 0.0;
+                if (isnan(memEcho) || isinf(memEcho)) memEcho = 0.0;
+                memEcho = clamp(memEcho, -1.0, 1.0);
+                float sum0    = total + ((memMode > 0u) ? 0.35 * memEcho : 0.0);
+                if (isnan(sum0) || isinf(sum0)) sum0 = 0.0;
+
+                float hx     = readLdsHot(i, in_is_b);
+                float rawAct = (role == 3u) ? fastTanh(sum0 * 0.72) : fastTanh(max(0.0, sum0) * 0.90);
+                float n_act  = clamp(0.10 * hx + 0.90 * rawAct, -1.0, 1.0);
+                if (isnan(n_act) || isinf(n_act)) n_act = 0.0;
+
+                packedOut = packHalf2x16(vec2(n_act, 0.0));
+
+                if (sub == 4u) {
+                    if (memMode > 0u) {
+                        float nm = clamp(nd.tau_exact * memEcho + (1.0 - nd.tau_exact) * n_act, -1.0, 1.0);
+                        nm = (isnan(nm) || isinf(nm)) ? 0.0 : nm;
+                        // Exact fp16 rounding parity with legacy Pool[idx].crc32c!
+                        sub_mem[st_off + i] = unpackHalf2x16(packHalf2x16(vec2(0.0, nm))).y;
+                    }
+                    if (role == 3u && ((blk.out_mask & (1u << out_axis)) != 0u)) {
+                        float raw_m = unpackHalf2x16(packedOut).x;
+                        float mv    = (gate_w >= 0.99) ? raw_m : (raw_m * gate_w);
+                        sub_out[aid * 64u + blk_id * 16u + out_axis] = mv;
+                        if (out_axis < 6u) s_mv[out_axis] = mv;
+                        bool allow_motor = (pc.write_motors == 1u)
+                                        || (pc.write_motors == 2u && (Ctrl[aid].context_phase & 3u) < 2u && pc.is_gest == 0u);
+                        if (allow_motor && gate_w >= 0.50 && out_axis < 6u) {
+                            Motor[aid].axis[out_axis] = mv;
+                        }
+                    }
+                }
+            }
+
+            if (in_is_b) s_hot_a[i] = packedOut;
+            else         s_hot_b[i] = packedOut;
+        }
+        barrier();
+    }
+
+    // 3. Commit final subtick-4 Hot state + RMS-scaled seam + Hybrid scatter to Neocortex HotA/HotB
+    for (uint i = lid; i < n_cnt; i += 256u) {
+        uint hv = s_hot_b[i];
+        sub_hot[st_off + i] = hv;
+        if (pc.scatter_hot != 0u && gate_w >= 0.50) {
+            PrismSubNode nd = nodes[n_base + i];
+            if ((nd.flags_role & 3u) != 3u) {
+                uint dst = aid * 32768u + (nd.extra_meta >> 16u);
+                HotA[dst] = hv;
+                HotB[dst] = hv;
+            }
+        }
+    }
+    if (lid < 6u) {
+        float sq = 0.0;
+        for (uint k = 0u; k < 6u; ++k) sq += s_mv[k] * s_mv[k];
+        float inv_rms = (sq > 1e-8) ? inversesqrt(sq * (1.0 / 6.0) + 1e-6) : 0.0;
+        sub_out[aid * 64u + blk_id * 16u + 8u + lid] = clamp(s_mv[lid] * inv_rms, -4.0, 4.0);
+    }
+}

@@ -1,0 +1,375 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+#include "prism_io_bus.glsl"
+
+struct EcoAgentMeta {
+    float energy, health, fatigue, warmth;
+    float age_epochs, epistemic_rank, fertility, self_pred_ema;
+    uint  bio_sex, generation, mode_state, alive;
+    uint  food_eaten, food_shared, mates_count, deliberate_ticks;
+    uint  mate_cooldown, shelter_ticks, explore_ticks, carrying_raw;
+    uint  built_cooked, lineage_hash, parent_xx, parent_xy;
+    uint  memorial_timer, sleep_ticks, startle_wakes, pad0;
+};
+
+struct EcoResource {
+    float x, y, z, radius;
+    float biomass, max_biomass, regen_rate;
+    uint  flags;
+};
+
+struct EcoMateEvent {
+    uint mom_slot, dad_slot, step_occurred, fertility_q16;
+};
+
+layout(std430, set = 0, binding = 0) coherent buffer BufEcoAgents { EcoAgentMeta EAgents[]; };
+layout(std430, set = 0, binding = 1) coherent buffer BufEcoRes    { EcoResource  ERes[];    };
+layout(std430, set = 0, binding = 2) coherent buffer BufEcoMates {
+    uint         mate_count;
+    uint         deaths_epoch;
+    uint         births_reserved;
+    uint         pad0;
+    EcoMateEvent mates[16];
+} EMates;
+
+layout(std430, set = 0, binding = 3) coherent buffer BufEcoSocial {
+    float bond[256];
+    float kin_r[256];
+    uint  help_given_cnt[16];
+    uint  discoverer_helps[16];
+    uint  kin_helps[16];
+    uint  stranger_helps[16];
+    uint  memorial_takes[16];
+    uint  pad[16];
+} Soc;
+
+layout(push_constant) uniform Push {
+    uint  era, phys_step, world_seed, reset_flag;
+    float eps_explore;
+    float burn_scale;   /* Auto-scaled for 10-min epochs (~0.015) vs fast tests (1.0) */
+    float night_phase;  /* 0.0 = day, 1.0 = night */
+    uint  pad0;
+} pc;
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+
+    EcoAgentMeta ea = EAgents[aid];
+
+    // Resource regeneration (lane 0 updates food nodes cleanly)
+    if (aid == 0u) {
+        for (uint r = 0u; r < 64u; ++r) {
+            if ((ERes[r].flags == 1u || ERes[r].flags == 2u) && ERes[r].biomass < ERes[r].max_biomass) {
+                ERes[r].biomass = min(ERes[r].max_biomass, ERes[r].biomass + ERes[r].regen_rate);
+            }
+        }
+    }
+
+    // Initial spawn at start of epoch
+    if (pc.reset_flag != 0u) {
+        float ang = float(aid) * 0.3926991 + float(pc.world_seed & 31u) * 0.1;
+        float rad = (ea.epistemic_rank > 0.65) ? 2.2 : 5.6;
+        Body[aid].pos_yaw  = vec4(cos(ang) * rad, sin(ang) * rad, ((aid & 1u) != 0u ? 0.8 : -0.8), ang + 3.14159);
+        Body[aid].att_meta = vec4(0.0, 0.0, 0.0, 1.0);
+        Body[aid].emit0    = vec4(0.0);
+        Body[aid].emit1    = vec4(0.0);
+        Ctrl[aid].context_phase = 3u;
+        Ctrl[aid].slot_flags    = (ea.alive == 0u) ? 1u : 2u;
+        Ctrl[aid].step_seed     = hash32(pc.world_seed ^ (aid * 747796405u + 19u));
+        if (ea.alive != 0u) {
+            ea.warmth = 1.0;
+            ea.health = (ea.health <= 0.0) ? 1.0 : ea.health;
+            ea.memorial_timer = 0u;
+            EAgents[aid] = ea;
+        }
+        return;
+    }
+
+    // If dead: tick down Last Will memorial timer (48 ticks) and freeze slot
+    if (ea.alive == 0u) {
+        if (ea.memorial_timer > 0u) {
+            ea.memorial_timer -= 1u;
+            EAgents[aid].memorial_timer = ea.memorial_timer;
+        }
+        Ctrl[aid].slot_flags = 1u;
+        Ctrl[aid].pad0 = 0u;
+        Ctrl[aid].pad1 = 0u;
+        return;
+    }
+
+    if (ea.mate_cooldown > 0u) ea.mate_cooldown -= 1u;
+
+    // Motion from Motor[6]
+    float u_yaw   = clamp(0.5 * (Motor[aid].axis[0] + Motor[aid].axis[1]), -1.0, 1.0);
+    float u_pitch = clamp(0.5 * (Motor[aid].axis[2] + Motor[aid].axis[3]), -1.0, 1.0);
+    float u_thr   = clamp(0.5 * (Motor[aid].axis[4] + Motor[aid].axis[5]), -1.0, 1.0);
+
+    vec3  pos   = Body[aid].pos_yaw.xyz;
+    float yaw   = Body[aid].pos_yaw.w + u_yaw * 0.24;
+    float pitch = clamp(Body[aid].att_meta.x + u_pitch * 0.16, -0.85, 0.85);
+    float spd   = (ea.mode_state == 0u) ? (0.14 + 0.16 * max(u_thr, -0.3)) : 0.0;
+    vec3  fwd   = vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+    vec3  npos  = pos + fwd * spd;
+
+    float wall_pen = 0.0;
+    if (abs(npos.x) > 9.1 || abs(npos.y) > 9.1 || abs(npos.z) > 4.6) {
+        npos = clamp(npos, vec3(-9.0, -9.0, -4.5), vec3(9.0, 9.0, 4.5));
+        wall_pen = -0.18;
+        yaw += 0.65;
+    }
+
+    float bs = max(pc.burn_scale, 0.002);
+
+    // 1. Anti-Fake-Guru Decay: epistemic_rank fades over ~128 steps without verified results!
+    ea.epistemic_rank = max(0.05, ea.epistemic_rank * (1.0 - 0.0078 * bs));
+    ea.self_pred_ema = mix(ea.self_pred_ema, clamp(Motor[aid].surprise, 0.0, 1.0), 0.05);
+
+    // 2. Check Cover, Hearths, Huddling & Oxytocin Friend Buff
+    float pilD = 9.0;
+    vec2 pxy[4] = vec2[4](vec2(-4.5, -4.5), vec2(4.5, -4.5), vec2(-4.5, 4.5), vec2(4.5, 4.5));
+    for (int i = 0; i < 4; ++i) pilD = min(pilD, length(npos.xy - pxy[i]) - 1.15);
+    float wallD    = min(min(9.6 - abs(npos.x), 9.6 - abs(npos.y)), 5.0 - abs(npos.z));
+    bool  in_cover = (min(pilD, wallD) < 1.35);
+
+    bool near_hearth = false;
+    for (uint r = 0u; r < 64u; ++r) {
+        uint fl = ERes[r].flags;
+        if (fl < 3u) continue;
+        float d = length(npos - vec3(ERes[r].x, ERes[r].y, ERes[r].z));
+        if (fl == 4u && d < ERes[r].radius + 1.5) in_cover = true;
+        if (fl == 3u && d < 2.8) { in_cover = true; near_hearth = true; }
+    }
+
+    uint  huddle_cnt = 0u;
+    float best_friend_bond = 0.0;
+    for (uint o = 0u; o < 16u; ++o) {
+        if (o == aid || EAgents[o].alive == 0u) continue;
+        float d = length(npos - Body[o].pos_yaw.xyz);
+        if (d < 2.6) huddle_cnt++;
+        if (d < 3.2) best_friend_bond = max(best_friend_bond, Soc.bond[aid * 16u + o]);
+    }
+
+    float cold_exposure = pc.night_phase * (in_cover ? 0.25 : 1.0) * (huddle_cnt > 0u ? 0.40 : 1.0);
+    if (near_hearth) cold_exposure = 0.0;
+    if (cold_exposure > 0.35) {
+        ea.warmth = max(0.0, ea.warmth - 0.00075 * bs * cold_exposure);
+    } else {
+        ea.warmth = min(1.0, ea.warmth + 0.00090 * bs * (1.0 - 0.5 * pc.night_phase));
+        if (pc.night_phase > 0.55 && (in_cover || huddle_cnt > 0u)) ea.shelter_ticks += 1u;
+    }
+
+    // Oxytocin Social Buff & Autonomous Sleep Physiology
+    float oxy_discount = 1.0 - 0.25 * clamp(best_friend_bond, 0.0, 1.0);
+    float cold_tax     = (ea.warmth < 0.35) ? 1.85 : 1.0;
+    float sleep_disc   = (ea.mode_state != 0u) ? 0.45 : 1.0;
+    float base_burn    = 0.00048 * bs * cold_tax * oxy_discount * sleep_disc;
+    float move_burn    = (ea.mode_state == 0u) ? (0.00028 * abs(u_thr) + 0.00010 * (abs(u_yaw) + abs(u_pitch))) * bs : 0.0;
+    ea.energy -= (base_burn + move_burn);
+
+    if (ea.mode_state == 0u) {
+        ea.fatigue = min(1.0, ea.fatigue + (0.00065 + 0.00025 * abs(u_thr)) * bs);
+        if (ea.fatigue >= 0.98) {
+            ea.mode_state = 2u; /* FORCED_CRASH */
+            ea.health = max(0.0, ea.health - 0.05);
+        } else if (ea.fatigue >= 0.78 && (in_cover || near_hearth || huddle_cnt > 0u || pc.night_phase > 0.45)) {
+            ea.mode_state = 1u; /* AUTONOMOUS_SLEEP */
+        }
+    } else {
+        ea.sleep_ticks += 1u;
+        ea.fatigue = max(0.0, ea.fatigue - 0.0022 * bs);
+        ea.health  = min(1.0, ea.health + 0.0010 * bs);
+        if (ea.energy < 0.22 || ea.warmth < 0.20) {
+            ea.mode_state = 0u; /* Startle wake from danger */
+            ea.startle_wakes += 1u;
+        } else if (ea.fatigue <= 0.12) {
+            ea.mode_state = 0u; /* Rested wakeup */
+        }
+    }
+
+    if (ea.energy < 0.15 || ea.warmth < 0.15) {
+        ea.health = max(0.0, ea.health - 0.0015 * bs);
+    } else if (ea.energy > 0.55 && ea.warmth > 0.45) {
+        ea.health = min(1.0, ea.health + 0.0004 * bs);
+    }
+
+    float reward = wall_pen;
+    if (ea.energy < 0.35) reward -= 0.16;
+    if (ea.warmth < 0.35) reward -= 0.14;
+    if (pc.night_phase > 0.55 && (in_cover || huddle_cnt > 0u)) reward += 0.05;
+    if (spd > 0.14 && wall_pen == 0.0) {
+        ea.explore_ticks += 1u;
+        reward += 0.015;
+    }
+
+    // 3. Era 2 Foraging + Raw Carrying + Cooking at Hearth (x2.5 calories!)
+    float best_fdist = 99.0;
+    vec3  best_fpos  = vec3(0.0);
+    for (uint r = 0u; r < 64u; ++r) {
+        if (ERes[r].flags != 1u && ERes[r].flags != 2u) continue;
+        if (ERes[r].biomass <= 0.08) continue;
+        vec3  rp = vec3(ERes[r].x, ERes[r].y, ERes[r].z);
+        float d  = length(npos - rp);
+        if (d < best_fdist) { best_fdist = d; best_fpos = rp; }
+        if (d < ERes[r].radius + 0.75) {
+            if (pc.era >= 2u && ea.carrying_raw == 0u && ea.energy > 0.65 && Motor[aid].axis[4] > 0.35) {
+                ERes[r].biomass = max(0.0, ERes[r].biomass - 0.35);
+                ea.carrying_raw = 1u;
+                reward         += 0.35;
+                break;
+            } else if (ea.energy < 1.35) {
+                float bite = min(ERes[r].biomass, 0.35);
+                ERes[r].biomass -= bite;
+                ea.energy         = min(1.45, ea.energy + bite * 0.95);
+                ea.food_eaten    += 1u;
+                ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.06);
+                reward           += 1.25;
+                break;
+            }
+        }
+    }
+    if (ea.carrying_raw != 0u && near_hearth) {
+        ea.carrying_raw   = 0u;
+        ea.energy         = min(1.50, ea.energy + 0.82);
+        ea.warmth         = 1.0;
+        ea.food_eaten    += 1u;
+        ea.built_cooked  += (1u << 16u);
+        ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.14);
+        reward           += 2.20;
+    }
+
+    // 4. Deep-Dive 6 Bio-Social Traditions:
+    bool want_transfer = (Motor[aid].axis[5] >= 0.55) && (ea.energy > 0.58);
+    bool did_transfer  = false;
+
+    for (uint o = 0u; o < 16u; ++o) {
+        if (o == aid) continue;
+        EcoAgentMeta eo = EAgents[o];
+        float d = length(npos - Body[o].pos_yaw.xyz);
+
+        // Slow decay of unused bond (Tit-for-Tat forgets freeloaders!)
+        float bij = Soc.bond[aid * 16u + o];
+        if (bij > 0.0) Soc.bond[aid * 16u + o] = max(0.0, bij - 0.00025 * bs);
+
+        // (C) Memorial / Last Will Inheritance
+        if (eo.alive == 0u) {
+            if (eo.memorial_timer > 0u && d < 3.0) {
+                ea.deliberate_ticks += 3u;
+                ea.epistemic_rank    = min(1.0, ea.epistemic_rank + 0.015);
+                reward              += 0.45 * clamp(eo.epistemic_rank, 0.2, 1.0);
+                if ((pc.phys_step & 15u) == 0u) atomicAdd(Soc.memorial_takes[aid], 1u);
+            }
+            continue;
+        }
+
+        float kin_ij = Soc.kin_r[aid * 16u + o];
+
+        // (B) Cultural Osmosis near high-epistemic discoverer
+        if (eo.epistemic_rank > 0.68 && d < 4.0) {
+            ea.deliberate_ticks += 1u;
+            reward              += 0.06 * eo.epistemic_rank;
+        }
+
+        // (A) Mutual Aid Transfer (15% Ping-Pong Tax + Real-Need Gate)
+        bool real_need = (eo.energy <= 0.48) || (eo.warmth <= 0.45) || (eo.health <= 0.50);
+        if (want_transfer && !did_transfer && d < 2.2 && real_need) {
+            ea.energy         -= 0.12;
+            EAgents[o].energy  = min(1.35, EAgents[o].energy + 0.102);
+            ea.food_shared    += 1u;
+            did_transfer       = true;
+
+            Soc.bond[aid * 16u + o] = min(1.0, Soc.bond[aid * 16u + o] + 0.14);
+            Soc.bond[o * 16u + aid] = min(1.0, Soc.bond[o * 16u + aid] + 0.18);
+
+            float hier_val = 0.65 * eo.epistemic_rank + 0.45 * kin_ij + 0.35 * bij;
+            reward        += 0.35 + 1.45 * hier_val;
+            ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.04 * (0.5 + eo.epistemic_rank));
+
+            atomicAdd(Soc.help_given_cnt[aid], 1u);
+            if (eo.epistemic_rank >= 0.65) atomicAdd(Soc.discoverer_helps[aid], 1u);
+            if (kin_ij >= 0.5) atomicAdd(Soc.kin_helps[aid], 1u);
+            else               atomicAdd(Soc.stranger_helps[aid], 1u);
+        }
+
+        // (D) Live XX x XY Mating (scaled cooldown for 10-min epochs!)
+        if (ea.bio_sex == 0u && eo.bio_sex == 1u && d < 1.85 &&
+            ea.energy >= 0.68 && eo.energy >= 0.68 &&
+            ea.fertility >= 0.35 && eo.fertility >= 0.35 &&
+            ea.mate_cooldown == 0u && eo.mate_cooldown == 0u)
+        {
+            uint mslot = atomicAdd(EMates.mate_count, 1u);
+            if (mslot < 16u) {
+                EMates.mates[mslot].mom_slot      = aid;
+                EMates.mates[mslot].dad_slot      = o;
+                EMates.mates[mslot].step_occurred = pc.phys_step;
+                EMates.mates[mslot].fertility_q16 = uint(clamp(ea.fertility * eo.fertility, 0.0, 1.0) * 65535.0);
+                ea.energy               -= 0.12;
+                EAgents[o].energy       -= 0.10;
+                uint mcd                 = uint(384.0 / clamp(bs, 0.015, 1.0));
+                ea.mate_cooldown         = mcd;
+                EAgents[o].mate_cooldown = mcd;
+                ea.mates_count          += 1u;
+                EAgents[o].mates_count  += 1u;
+                Soc.bond[aid * 16u + o]  = min(1.0, Soc.bond[aid * 16u + o] + 0.25);
+                Soc.bond[o * 16u + aid]  = min(1.0, Soc.bond[o * 16u + aid] + 0.25);
+                reward                  += 1.65;
+            }
+        }
+    }
+
+    bool active_delib = (ea.carrying_raw != 0u) || did_transfer ||
+                        (pc.night_phase > 0.45 && in_cover && abs(u_thr) < 0.30) ||
+                        (best_fdist < 3.0 && abs(u_thr) < 0.35 && wall_pen == 0.0);
+    if (ea.mode_state == 0u && active_delib) ea.deliberate_ticks += 1u;
+
+    // 5. Era 2 Shelter Building / Elder Hearth Ignition (only when NOT transferring food!)
+    if (pc.era >= 2u && !did_transfer && ea.energy > 0.84 && Motor[aid].axis[5] > 0.72 && (pc.phys_step & 63u) == aid) {
+        for (uint r = 20u; r < 64u; ++r) {
+            if (ERes[r].flags == 0u) {
+                uint exp0 = 0u;
+                uint kind = (ea.epistemic_rank >= 0.65 && r < 24u) ? 3u : 4u;
+                if (atomicCompSwap(ERes[r].flags, exp0, kind) == 0u) {
+                    ERes[r].x = npos.x; ERes[r].y = npos.y; ERes[r].z = npos.z;
+                    ERes[r].radius = 1.10; ERes[r].biomass = 1.0; ERes[r].max_biomass = 1.0; ERes[r].regen_rate = 0.0;
+                    ea.energy         -= 0.16;
+                    ea.built_cooked   += 1u;
+                    ea.epistemic_rank  = min(1.0, ea.epistemic_rank + 0.10);
+                    reward          += (pc.night_phase > 0.40) ? 1.35 : 0.65;
+                }
+                break;
+            }
+        }
+    }
+
+    // 6. Death -> Trigger 48-tick Last Will / Memorial Knowledge Pulse!
+    if (ea.energy <= 0.0 || ea.health <= 0.0) {
+        ea.energy         = 0.0;
+        ea.alive          = 0u;
+        ea.memorial_timer = 48u;
+        reward            = -2.0;
+        atomicAdd(EMates.deaths_epoch, 1u);
+    }
+
+    // 7. Write back Body, Bio-error, and Meta
+    Body[aid].pos_yaw  = vec4(npos, yaw);
+    Body[aid].att_meta = vec4(pitch, 0.0, ea.energy, float(ea.alive));
+    Body[aid].emit0    = (best_fdist < 50.0) ? vec4(best_fpos, 1.0) : vec4(0.0);
+    Body[aid].emit1    = vec4(0.0);
+
+    float td_err = clamp(reward * 0.65, -1.8, 1.8);
+    Ctrl[aid].context_phase = 3u;
+    Ctrl[aid].slot_flags    = 0u;
+    Ctrl[aid].step_seed     = hash32(pc.world_seed ^ (pc.phys_step * 2654435761u + aid * 97u));
+    Ctrl[aid].pad0          = packHalf2x16(vec2(td_err * sign(u_yaw + 1e-4), td_err * sign(u_pitch + 1e-4)));
+    Ctrl[aid].pad1          = packHalf2x16(vec2(td_err * sign(u_thr + 1e-4), reward));
+
+    EAgents[aid] = ea;
+}

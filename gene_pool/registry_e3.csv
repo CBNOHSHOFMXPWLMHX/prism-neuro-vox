@@ -1,0 +1,6 @@
+name,role,epoch_born,viability,status,maze3d_goals,heists,cunning,hybrids,mean_latch
+Mother_E2,Matriarch,0,70,ALIVE,9G,0H,0.0,0,0.00
+Trickster_E2,Trickster,1,70,ALIVE,9G,1H,250.0,167,0.07
+Naive_Rookie,Baseline,3,0,EXTINCT,0G,0H,0.0,0,0.00
+Heist_Master_E3,Mastermind,2,100,ALIVE,9G,10H,1220.0,167,0.08
+Child_E3,Gen3_Mastermind,3,100,ALIVE,9G,2H,980.0,178,0.15

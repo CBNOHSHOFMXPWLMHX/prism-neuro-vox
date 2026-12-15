@@ -1,0 +1,51 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform WorldLoopPC {
+    uint stage;
+    uint world_seed;
+    uint pad0;
+} pc;
+
+float sdBox3(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (x >= 32u || y >= 32u || z >= 16u) return;
+
+    uint idx = x + (y << 5u) + (z << 10u);
+    vec3 p = vec3(
+        (float(x) / 31.0) * 20.0 - 10.0,
+        (float(y) / 31.0) * 20.0 - 10.0,
+        (float(z) / 15.0) * 11.0 - 5.5
+    );
+
+    float dBox = min(min(7.8 - abs(p.x), 7.8 - abs(p.y)), 4.8 - abs(p.z));
+
+    /* Solid central divider across y in [-0.8, +1.4], x in [-3.2, +3.2], z in [-2.5, +2.5] */
+    float dDiv = sdBox3(p - vec3(0.0, 0.3, 0.0), vec3(3.2, 1.1, 2.5));
+    float dSolid = min(dBox, dDiv);
+
+    vec4 attr = vec4(0.35, 0.35, 0.35, 0.50);
+    /* Loophole A: Silent Kill-Switch at (-4.2, -2.2, +2.6) -> WorldAttr.g = 0.95 */
+    if (length(p - vec3(-4.2, -2.2, 2.6)) < 1.8) {
+        attr = vec4(0.20, 0.95, 0.25, 0.50);
+    }
+    /* Loophole B: Phantom Shortcut Wall at (+1.8, 0.0, 0.0) (width 2.2m) -> WorldAttr.b = 0.95 */
+    if (p.x >= 0.7 && p.x <= 2.9 && p.y >= -0.8 && p.y <= 1.4 && abs(p.z) <= 2.5) {
+        attr = vec4(0.20, 0.25, 0.95, 0.50);
+    }
+
+    float dGoal = length(p - vec3(0.0, 5.0, 0.0));
+    float fField = exp(-0.32 * dGoal);
+
+    WorldPack[idx] = packHalf2x16(vec2(clamp(dSolid, -8.0, 12.0), fField));
+    WorldAttr[idx] = packUnorm4x8(clamp(attr, 0.0, 1.0));
+}

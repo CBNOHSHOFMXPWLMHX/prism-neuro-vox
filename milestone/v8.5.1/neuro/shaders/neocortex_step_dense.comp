@@ -1,0 +1,424 @@
+#version 450
+
+// Pure Register-Cached + On-Chip LDS Neocortex (ZERO eye code, ZERO local arrays, ZERO VRAM reads in sub 0..4!)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+struct NeuroStats {
+    uint active_count, total_born, total_pruned, nan_count;
+    uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
+    uint eye_count, surprise_accum_q16, surprise_samples, eyes_born;
+};
+
+struct PrismDenseNeoCore {
+    uvec4 c0; // x=w_local_packed, y=dna_lo, z=dna_hi, w=meta_pack
+    uvec4 c1; // 8 x uint16 src_pack
+};
+
+struct PrismDenseNeoDyn {
+    float morph_z;
+    float mem_echo;
+    uint  aux_z;
+    uint  aux_w;
+};
+
+struct PrismDenseMotorM2 {
+    uint m2_pack[6];
+    uint pad0;
+    uint pad1;
+};
+
+layout(std430, set = 0, binding = 0) readonly  buffer BufHotA         { uint              HotA[];         };
+layout(std430, set = 0, binding = 1)           buffer BufHotB         { uint              HotB[];         };
+layout(std430, set = 0, binding = 2) readonly  buffer BufDenseCore    { PrismDenseNeoCore DenseCore[];    };
+layout(std430, set = 0, binding = 3)           buffer BufDenseDyn     { PrismDenseNeoDyn  DenseDyn[];     };
+layout(std430, set = 0, binding = 4) readonly  buffer BufDenseM2      { PrismDenseMotorM2 DenseM2[];      };
+layout(std430, set = 0, binding = 5) writeonly buffer BufPool         { NeuroMetaCluster  Pool[];         };
+layout(std430, set = 0, binding = 6) coherent  buffer BufStats        { NeuroStats        Stats[];        };
+layout(std430, set = 0, binding = 7) readonly  buffer BufActiveCounts { uint              ActiveCounts[]; };
+
+struct PrismExecState {
+    float gaze_az, gaze_el, alpha_lock, fovea_gain;
+    float macro_u[6];
+    uint  macro_ttl, macro_sym, neuromod_s8x4, macro_commits, macro_aborts, ndp_births;
+};
+
+layout(std430, set = 0, binding = 8) readonly  buffer BufExec         { PrismExecState    Exec[];         };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform Push {
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, dream_mode, pad1;
+} pc;
+
+shared uint s_hot_a[2048];
+shared uint s_hot_b[2048];
+shared uint s_phase[2][192];
+shared uint s_lpos[2][192];
+shared uint s_lcnt[2][192];
+shared float s_ne_mod;
+
+float fastTanh(float x) {
+    float xc = clamp(x, -3.0, 3.0);
+    float x2 = xc * xc;
+    return xc * (27.0 + x2) / (27.0 + 9.0 * x2);
+}
+
+float ternaryAddFast(uint packed, int slot, float val, uint flipBit) {
+    uint code    = bitfieldExtract(packed, slot * 2, 2);
+    uint mask    = (code != 0u) ? 0xFFFFFFFFu : 0u;
+    uint signXor = ((code == 2u) ? 0x80000000u : 0u) ^ (flipBit << 31u);
+    return uintBitsToFloat((floatBitsToUint(val) ^ signXor) & mask);
+}
+
+float readSrcVal(uint base, uint enc, bool in_is_b) {
+    if (enc == 0xFFFFu) return 0.0;
+    if ((enc & 0x8000u) == 0u) {
+        return unpackHalf2x16(in_is_b ? s_hot_b[enc] : s_hot_a[enc]).x;
+    }
+    return unpackHalf2x16(HotA[base + (enc & 0x7FFFu)]).x;
+}
+
+void initNode(uint aid, uint base, uint d_base, uint i,
+              out uvec4 c0, out uvec4 c1, out vec2 dyn, out uint aux_z)
+{
+    PrismDenseNeoCore nc = DenseCore[d_base + i];
+    PrismDenseNeoDyn  dn = DenseDyn[d_base + i];
+    c0    = nc.c0;
+    c1    = nc.c1;
+    dyn   = vec2(dn.morph_z, dn.mem_echo);
+    aux_z = dn.aux_z;
+
+    uint idx  = base + (aux_z & 0x7FFFu);
+    uint role = c0.w & 3u;
+    uint hv   = HotA[idx];
+    s_hot_a[i] = hv;
+
+    if (role == 1u) {
+        float hx = unpackHalf2x16(hv).x;
+        uint bid = (c0.w >> 2u) & 0xFFu;
+        if (((c0.w >> 18u) & 1u) != 0u && hx > 0.30) {
+            atomicOr(s_phase[0][bid], 1u << ((c0.w >> 10u) & 7u));
+        }
+        if (bitfieldExtract(c0.x, 26, 2) >= 2u) {
+            atomicAdd(s_lpos[0][bid], uint(clamp(hx, 0.0, 1.0) * 1024.0));
+            atomicAdd(s_lcnt[0][bid], 1u);
+        }
+    } else if (role == 2u) {
+        // Already computed by neocortex_eyes_dense.comp into HotB[idx]!
+        s_hot_b[i] = HotB[idx];
+    }
+}
+
+void stepNode(uint aid, uint base, uint d_base, uint i, uint sub, bool gest,
+              uvec4 c0, uvec4 c1, inout vec2 dyn, uint aux_z)
+{
+    uint role = c0.w & 3u;
+    if (role == 2u) {
+        if (sub == 1u) s_hot_a[i] = s_hot_b[i];
+        return;
+    }
+    if (role == 0u) return;
+
+    uint cur_b   = sub & 1u;
+    uint nxt_b   = cur_b ^ 1u;
+    bool in_is_b = (cur_b != 0u);
+
+    bool isOwner4 = ((c0.w >> 19u) & 1u) != 0u;
+    if (role == 1u && isOwner4) {
+        if (in_is_b) s_hot_a[i] = 0u; else s_hot_b[i] = 0u;
+        return;
+    }
+
+    uint owner      = bitfieldExtract(c0.x, 26, 2);
+    bool isCogCol   = (role == 1u) && (owner == 3u) && !isOwner4;
+    bool isAssocHub = ((c0.w >> 18u) & 1u) != 0u;
+    uint bid        = (c0.w >> 2u)  & 0xFFu;
+    uint gx         = (c0.w >> 13u) & 31u;
+    float biasVal   = float(bitfieldExtract(int(c0.w), 24, 8)) * 0.025;
+    vec2  hot       = unpackHalf2x16(in_is_b ? s_hot_b[i] : s_hot_a[i]);
+
+    float a0  = readSrcVal(base, c1.x & 0xFFFFu, in_is_b);
+    float a1  = readSrcVal(base, c1.x >> 16u,    in_is_b);
+    float a2  = readSrcVal(base, c1.y & 0xFFFFu, in_is_b);
+    float a3  = readSrcVal(base, c1.y >> 16u,    in_is_b);
+    float a4  = readSrcVal(base, c1.z & 0xFFFFu, in_is_b);
+    float a5  = readSrcVal(base, c1.z >> 16u,    in_is_b);
+    float ax0 = readSrcVal(base, c1.w & 0xFFFFu, in_is_b);
+    float ax1 = readSrcVal(base, c1.w >> 16u,    in_is_b);
+
+    if (isAssocHub || gx == 7u) {
+        float h0 = 0.5 * ((a1 + a2) + (a3 + a4));
+        float h1 = 0.5 * ((a1 - a2) + (a3 - a4));
+        float h2 = 0.5 * ((a1 + a2) - (a3 + a4));
+        float h3 = 0.5 * ((a1 - a2) - (a3 - a4));
+        a1 = h0; a2 = h1; a3 = h2; a4 = h3;
+    }
+
+    uint  pMask = (role == 1u && !isAssocHub) ? s_phase[cur_b][bid] : 0u;
+    float branchA = biasVal;
+    float branchB = 0.0;
+    bool  gestMotorHandled = false;
+    float gestRawAct = 0.0;
+
+    if (role == 3u) {
+        float core_sum = biasVal;
+        float col_sum  = 0.0;
+        uint  aw       = DenseDyn[d_base + i].aux_w;
+        uint  cm       = aw & 0xFFu;
+        uint  c3       = gest ? 0u : ((aw >> 8u) & 0xFFu);
+        float t0 = ternaryAddFast(c0.x, 0, a0,  0u); if ((cm &   1u) != 0u) core_sum += t0; else if ((c3 &   1u) != 0u) col_sum += t0;
+        float t1 = ternaryAddFast(c0.x, 1, a1,  0u); if ((cm &   2u) != 0u) core_sum += t1; else if ((c3 &   2u) != 0u) col_sum += t1;
+        float t2 = ternaryAddFast(c0.x, 2, a2,  0u); if ((cm &   4u) != 0u) core_sum += t2; else if ((c3 &   4u) != 0u) col_sum += t2;
+        float t3 = ternaryAddFast(c0.x, 3, a3,  0u); if ((cm &   8u) != 0u) core_sum += t3; else if ((c3 &   8u) != 0u) col_sum += t3;
+        float t4 = ternaryAddFast(c0.x, 4, a4,  0u); if ((cm &  16u) != 0u) core_sum += t4; else if ((c3 &  16u) != 0u) col_sum += t4;
+        float t5 = ternaryAddFast(c0.x, 5, a5,  0u); if ((cm &  32u) != 0u) core_sum += t5; else if ((c3 &  32u) != 0u) col_sum += t5;
+        float t6 = ternaryAddFast(c0.x, 6, ax0, 0u); if ((cm &  64u) != 0u) core_sum += t6; else if ((c3 &  64u) != 0u) col_sum += t6;
+        float t7 = ternaryAddFast(c0.x, 7, ax1, 0u); if ((cm & 128u) != 0u) core_sum += t7; else if ((c3 & 128u) != 0u) col_sum += t7;
+
+        if (((aux_z >> 15u) & 1u) != 0u) {
+            uint c2_loc = (aux_z >> 16u) & 2047u;
+            uint c2_tq  = (aux_z >> 27u) & 3u;
+            float v = unpackHalf2x16(in_is_b ? s_hot_b[c2_loc] : s_hot_a[c2_loc]).x;
+            if (c2_tq == 1u) col_sum += v; else if (c2_tq == 2u) col_sum -= v;
+        }
+        uint out_ax = (c0.w >> 20u) & 15u;
+        if (out_ax < 6u) {
+            PrismDenseMotorM2 dm2 = DenseM2[aid * 6u + out_ax];
+            for (int w = 0; w < 6; ++w) {
+                uint pw = dm2.m2_pack[w];
+                if (pw == 0u) continue;
+                uint e0 = pw & 0xFFFFu;
+                if (((e0 >> 13u) & 1u) != 0u) {
+                    float v = unpackHalf2x16(in_is_b ? s_hot_b[e0 & 2047u] : s_hot_a[e0 & 2047u]).x;
+                    col_sum += (((e0 >> 11u) & 3u) == 1u) ? v : -v;
+                }
+                uint e1 = pw >> 16u;
+                if (((e1 >> 13u) & 1u) != 0u) {
+                    float v = unpackHalf2x16(in_is_b ? s_hot_b[e1 & 2047u] : s_hot_a[e1 & 2047u]).x;
+                    col_sum += (((e1 >> 11u) & 3u) == 1u) ? v : -v;
+                }
+            }
+        }
+        if (gest) {
+            float motherAct = fastTanh(core_sum * 0.72);
+            float gAlpha    = clamp(float(pc.pad1 & 0xFFFFu) / 65535.0, 0.0, 1.0);
+            gestRawAct      = fastTanh((mix(1.0, 0.45, gAlpha) * core_sum + mix(0.0, 2.00, gAlpha) * col_sum) * 0.72);
+            gestMotorHandled = true;
+            if (sub == 4u) {
+                uint pIdx = base + 14u + ((aux_z & 0x7FFFu) & ~31u);
+                Pool[pIdx].act   = motherAct;
+                Pool[pIdx].trace = fastTanh((0.45 * core_sum + 2.00 * col_sum) * 0.72);
+                float diff = motherAct - gestRawAct;
+                atomicAdd(Stats[aid].err_accum_q16, uint(diff * diff * 65536.0));
+                atomicAdd(Stats[aid].err_samples, 1u);
+            }
+        } else {
+            branchA = 0.45 * core_sum + 2.00 * col_sum;
+        }
+    } else {
+        branchA += ternaryAddFast(c0.x, 0, a0,  (pMask >> 0u) & 1u)
+                 + ternaryAddFast(c0.x, 2, a2,  (pMask >> 2u) & 1u)
+                 + ternaryAddFast(c0.x, 4, a4,  (pMask >> 4u) & 1u)
+                 + ternaryAddFast(c0.x, 6, ax0, (pMask >> 6u) & 1u);
+        branchB += ternaryAddFast(c0.x, 1, a1,  (pMask >> 1u) & 1u)
+                 + ternaryAddFast(c0.x, 3, a3,  (pMask >> 3u) & 1u)
+                 + ternaryAddFast(c0.x, 5, a5,  (pMask >> 5u) & 1u)
+                 + ternaryAddFast(c0.x, 7, ax1, (pMask >> 7u) & 1u);
+        if (isAssocHub) branchA += 2.0 * ax0 * ax1;
+    }
+
+    uint memMode = (role == 1u && gx >= 9u && gx <= 11u) ? bitfieldExtract(c0.x, 24, 2) : 0u;
+    if (isCogCol) {
+        if (memMode == 0u && ((aux_z >> 15u) & 1u) != 0u) {
+            uint p_loc = (aux_z >> 16u) & 2047u;
+            float gate = clamp(0.18 + 0.82 * max(unpackHalf2x16(in_is_b ? s_hot_b[p_loc] : s_hot_a[p_loc]).x, 0.0), 0.0, 1.0);
+            branchA *= gate;
+            branchB *= gate;
+        }
+        if (s_lcnt[cur_b][bid] > 1u) {
+            float meanPos = (float(s_lpos[cur_b][bid]) / 1024.0) / float(s_lcnt[cur_b][bid]);
+            branchA -= 0.15 * meanPos;
+            branchB -= 0.15 * meanPos;
+        }
+    }
+
+    float total   = branchA + branchB;
+    float memEcho = (memMode > 0u && !isnan(dyn.y) && !isinf(dyn.y)) ? clamp(dyn.y, -1.0, 1.0) : 0.0;
+    float opEcho  = isCogCol ? ((!isnan(dyn.x) && !isinf(dyn.x)) ? clamp(dyn.x, -1.0, 1.0) : 0.0) : memEcho;
+
+    float hx = (isnan(hot.x) || isinf(hot.x)) ? 0.0 : clamp(hot.x, -1.0, 1.0);
+    float rawAct = 0.0;
+    bool dyn_dirty = false;
+
+    if (gestMotorHandled) {
+        rawAct = gestRawAct;
+    } else if (isCogCol) {
+        vec4 g0123  = unpackSnorm4x8(c0.y);
+        vec4 g45tl  = unpackSnorm4x8(c0.z);
+        uint  w16   = c0.x & 0xFFFFu;
+        float mu_s  = 1.41421356 * inversesqrt(max(float(bitCount((w16 | (w16 >> 1u)) & 0x5555u)), 1.0));
+        float p_t   = clamp(total   - opEcho, -1.5, 1.5);
+        float p_a   = clamp(branchA - opEcho, -1.5, 1.5);
+
+        uint  clk_tier   = (gx <= 8u) ? 0u : ((gx == 9u) ? 1u : ((gx == 10u) ? 2u : 3u));
+        uint  clk_stride = 1u << clk_tier;
+        float tau_base   = mix(0.01, 0.35, 1.0 - (g45tl.z * 0.5 + 0.5));
+        float cfc_gate   = 0.5 + 0.5 * fastTanh(branchB);
+        float ne_mod     = s_ne_mod; // F3 Noradrenaline volatility gate (LDS-cached)!
+        float cfc_dec    = exp(-clamp(float(clk_stride) * (tau_base + (0.35 + 0.30 * ne_mod) * cfc_gate), 0.0, 4.0));
+        float cfc_mem    = clamp(opEcho * cfc_dec + (1.0 - cfc_dec) * fastTanh(branchA), -1.0, 1.0);
+        float latch_k    = clamp(g45tl.w * 0.5 + 0.5, 0.0, 1.0);
+
+        float a    = fastTanh(1.35 * branchA);
+        float b    = fastTanh(1.35 * branchB);
+        float cur  = fastTanh(mu_s * total);
+        float veto = clamp(1.0 - max(b, 0.0), 0.0, 1.0);
+
+        rawAct = fastTanh(g0123.x * (mu_s * (total + 0.25 * p_t))
+                        + g0123.y * (2.0 * a * b)
+                        + g0123.z * (mu_s * (branchA + 0.20 * p_a) * veto)
+                        + g0123.w * (2.0 * (cur - opEcho))
+                        + g45tl.x * (1.35 * cfc_mem)
+                        + g45tl.y * (0.85 * hx));
+        if (isnan(rawAct) || isinf(rawAct)) rawAct = 0.0;
+
+        if (sub == 4u && ((pc.phys_step & (clk_stride - 1u)) == 0u)) {
+            float hard_trig = (abs(total) > 0.55) ? (0.82 * sign(total) + 0.18 * opEcho) : (cfc_dec * opEcho);
+            float nOp = clamp(mix(cfc_mem, hard_trig, 0.40 * latch_k), -1.0, 1.0);
+            nOp = (isnan(nOp) || isinf(nOp)) ? 0.0 : nOp;
+            dyn.x = nOp;
+            Pool[base + (aux_z & 0x7FFFu)].morph_z = nOp;
+            dyn_dirty = true;
+        }
+    } else {
+        float sum0 = total + ((memMode > 0u) ? 0.35 * memEcho : 0.0);
+        if (isnan(sum0) || isinf(sum0)) sum0 = 0.0;
+        rawAct = fastTanh(sum0 * 0.72);
+    }
+
+    float new_act = clamp(0.10 * hx + 0.90 * rawAct, -1.0, 1.0);
+    if (isnan(new_act) || isinf(new_act)) { new_act = 0.0; atomicAdd(Stats[aid].nan_count, 1u); }
+
+    if (sub == 4u) {
+        if (memMode > 0u) {
+            float alpha = (memMode == 1u) ? 0.88 : ((memMode == 2u) ? 0.95 : 0.98);
+            memEcho = clamp(alpha * memEcho + (1.0 - alpha) * new_act, -1.0, 1.0);
+            if (isnan(memEcho) || isinf(memEcho)) memEcho = 0.0;
+            uint pk_mem = packHalf2x16(vec2(0.0, memEcho));
+            dyn.y = unpackHalf2x16(pk_mem).y;
+            Pool[base + (aux_z & 0x7FFFu)].crc32c = pk_mem;
+            dyn_dirty = true;
+        }
+        if (dyn_dirty) {
+            DenseDyn[d_base + i].morph_z  = dyn.x;
+            DenseDyn[d_base + i].mem_echo = dyn.y;
+        }
+    }
+
+    uint packedOut = packHalf2x16(vec2(new_act, hot.y));
+    if (in_is_b) s_hot_a[i] = packedOut;
+    else         s_hot_b[i] = packedOut;
+
+    if (role == 1u && sub < 4u) {
+        float q_act = unpackHalf2x16(packedOut).x;
+        if (isAssocHub && q_act > 0.30) {
+            atomicOr(s_phase[nxt_b][bid], 1u << ((c0.w >> 10u) & 7u));
+        }
+        if (owner >= 2u) {
+            atomicAdd(s_lpos[nxt_b][bid], uint(clamp(q_act, 0.0, 1.0) * 1024.0));
+            atomicAdd(s_lcnt[nxt_b][bid], 1u);
+        }
+    }
+
+    if (role == 3u && sub == 4u) {
+        uint out_ax = (c0.w >> 20u) & 15u;
+        if (out_ax < 6u) Motor[aid].axis[out_ax] = unpackHalf2x16(packedOut).x;
+    }
+}
+
+void main() {
+    uint aid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (aid >= 16u) return;
+
+    uint phase = Ctrl[aid].context_phase & 3u;
+    bool gest  = ((pc.pad1 >> 16u) & 1u) != 0u;
+    if (phase < 2u && !gest) return;
+
+    uint n_act = min(ActiveCounts[aid], 2048u);
+    if (n_act == 0u) return;
+
+    uint base   = aid * 32768u;
+    uint d_base = aid * 2048u;
+
+    for (uint b = lid; b < 192u; b += 64u) {
+        s_phase[0][b] = 0u; s_phase[1][b] = 0u;
+        s_lpos[0][b]  = 0u; s_lpos[1][b]  = 0u;
+        s_lcnt[0][b]  = 0u; s_lcnt[1][b]  = 0u;
+    }
+    if (lid == 0u) {
+        s_ne_mod = max(0.0, unpackSnorm4x8(Exec[aid].neuromod_s8x4).z);
+    }
+    barrier();
+
+    // Pass 0: Load HotA -> LDS + populate sub=0 brick masks (single lean loop!)
+    for (uint i = lid; i < n_act; i += 64u) {
+        uvec4 c0 = DenseCore[d_base + i].c0;
+        uint az  = DenseDyn[d_base + i].aux_z;
+        uint idx = base + (az & 0x7FFFu);
+        uint role = c0.w & 3u;
+        uint hv   = HotA[idx];
+        s_hot_a[i] = hv;
+
+        if (role == 1u) {
+            float hx = unpackHalf2x16(hv).x;
+            uint bid = (c0.w >> 2u) & 0xFFu;
+            if (((c0.w >> 18u) & 1u) != 0u && hx > 0.30) {
+                atomicOr(s_phase[0][bid], 1u << ((c0.w >> 10u) & 7u));
+            }
+            if (bitfieldExtract(c0.x, 26, 2) >= 2u) {
+                atomicAdd(s_lpos[0][bid], uint(clamp(hx, 0.0, 1.0) * 1024.0));
+                atomicAdd(s_lcnt[0][bid], 1u);
+            }
+        } else if (role == 2u) {
+            s_hot_b[i] = HotB[idx];
+        }
+    }
+    barrier();
+
+    // ALL 5 SUBTICKS: 1 subgroup/agent, ZERO VGPR spills, ZERO PCIe reads!
+    for (uint sub = 0u; sub < 5u; ++sub) {
+        for (uint i = lid; i < n_act; i += 64u) {
+            PrismDenseNeoCore nc = DenseCore[d_base + i];
+            PrismDenseNeoDyn  dn = DenseDyn[d_base + i];
+            vec2 dy = vec2(dn.morph_z, dn.mem_echo);
+            stepNode(aid, base, d_base, i, sub, gest, nc.c0, nc.c1, dy, dn.aux_z);
+        }
+        barrier();
+
+        uint cur_b = sub & 1u;
+        if (sub < 3u) {
+            for (uint b = lid; b < 192u; b += 64u) {
+                s_phase[cur_b][b] = 0u;
+                s_lpos[cur_b][b]  = 0u;
+                s_lcnt[cur_b][b]  = 0u;
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = lid; i < n_act; i += 64u) {
+        uint vox = DenseDyn[d_base + i].aux_z & 0x7FFFu;
+        HotB[base + vox] = s_hot_b[i];
+    }
+}
+

@@ -1,0 +1,24 @@
+=== SEED 101 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=1 | Collisions=185 | AvgReward=-0.833 | AvgClearance=1.11
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=0 | Collisions=26 | AvgReward=-0.558 | AvgClearance=1.65
+[TOPOLOGY] Layers X4..X9: [6 | 37, 47, 59, 41 | 4] | Axons(to_in=157, internal=181) | RelayBias(0:91, +:14, mid:60, deep:19)
+[VERIFY] Active=194 (stats=194) | LongAxons=338 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=101 | Base(G=1,C=185,R=-0.833) -> Trained(G=0,C=26,R=-0.558,Clr=1.65) | Active=194 | GPU=3611.6 ms (0.441 ms/pstep)
+=== SEED 202 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=3 | Collisions=133 | AvgReward=-0.668 | AvgClearance=1.24
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=0 | Collisions=5 | AvgReward=-0.488 | AvgClearance=1.58
+[TOPOLOGY] Layers X4..X9: [6 | 5, 8, 4, 5 | 4] | Axons(to_in=25, internal=6) | RelayBias(0:12, +:4, mid:6, deep:0)
+[VERIFY] Active=32 (stats=32) | LongAxons=31 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=202 | Base(G=3,C=133,R=-0.668) -> Trained(G=0,C=5,R=-0.488,Clr=1.58) | Active=32 | GPU=3582.9 ms (0.437 ms/pstep)
+=== SEED 303 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=4 | Collisions=118 | AvgReward=-0.496 | AvgClearance=1.27
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=0 | Collisions=0 | AvgReward=-0.570 | AvgClearance=2.17
+[TOPOLOGY] Layers X4..X9: [6 | 39, 56, 61, 44 | 4] | Axons(to_in=162, internal=205) | RelayBias(0:66, +:4, mid:85, deep:45)
+[VERIFY] Active=210 (stats=210) | LongAxons=367 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=303 | Base(G=4,C=118,R=-0.496) -> Trained(G=0,C=0,R=-0.570,Clr=2.17) | Active=210 | GPU=3580.4 ms (0.437 ms/pstep)
+=== SEED 404 ===
+[BASELINE_UNTRAINED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=1 | Collisions=180 | AvgReward=-0.838 | AvgClearance=1.16
+[FINAL_EMBODIED] Frozen 4-Ep Eval (1024 steps, lr=0, eps=0) | Goals=0 | Collisions=80 | AvgReward=-0.798 | AvgClearance=1.39
+[TOPOLOGY] Layers X4..X9: [6 | 40, 52, 53, 46 | 4] | Axons(to_in=161, internal=190) | RelayBias(0:97, +:12, mid:67, deep:15)
+[VERIFY] Active=201 (stats=201) | LongAxons=351 | NaN/Inf=0 | 100% PASS
+[V20 SUMMARY] seed=404 | Base(G=1,C=180,R=-0.838) -> Trained(G=0,C=80,R=-0.798,Clr=1.39) | Active=201 | GPU=3536.0 ms (0.432 ms/pstep)

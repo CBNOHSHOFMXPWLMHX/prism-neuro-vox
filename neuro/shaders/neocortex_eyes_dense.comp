@@ -1,0 +1,256 @@
+#version 450
+
+// 1 workgroup per agent, 128 threads -> 1 thread per SelfBornEye (zero relay divergence!)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+struct PrismDenseEye {
+    uint  local_id;
+    uint  voxel_idx;
+    uint  w_local_packed;
+    uint  seed_hash;
+    uint  eye_lat_lo;
+    uint  eye_lat_hi;
+    uint  eye_flags;
+    float trace;
+};
+
+layout(std430, set = 0, binding = 0) readonly  buffer BufDenseEyes      { PrismDenseEye    DenseEyes[];      };
+layout(std430, set = 0, binding = 1) readonly  buffer BufDenseEyeCounts { uint             DenseEyeCounts[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufPool           { NeuroMetaCluster Pool[];           };
+layout(std430, set = 0, binding = 3) coherent  buffer BufRawStats {
+    float ema_mean[8];
+    float ema_var[8];
+    float coverage[8];
+    uint  born_per_ch[8];
+    uint  mitosis_splits;
+    uint  probe_samples;
+    uint  rpad0;
+    uint  rpad1;
+} RawSt;
+layout(std430, set = 0, binding = 4) writeonly buffer BufHotB           { uint             HotB[];           };
+
+struct PrismExecState {
+    float gaze_az, gaze_el, alpha_lock, fovea_gain;
+    float macro_u[6];
+    uint  macro_ttl, macro_sym, neuromod_s8x4, macro_commits, macro_aborts, ndp_births;
+};
+
+layout(std430, set = 0, binding = 5) readonly  buffer BufExec           { PrismExecState   Exec[];           };
+
+struct PrismWish {
+    float ch_gain[8];
+    float dyn_warp[4];
+    float eff_grad[2];
+    float delta_v_gain;
+    uint  origin_id;
+};
+
+layout(std430, set = 0, binding = 6) readonly  buffer BufWish           { PrismWish        Wishes[];         };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform Push {
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, dream_mode, pad1;
+} pc;
+
+shared vec4 s_rm0, s_rm1, s_rv0, s_rv1;
+shared vec2 s_gaze;
+shared vec4 s_wch0, s_wch1, s_wdyn;
+
+float sampleGridSdf(ivec3 c) {
+    ivec3 cc = clamp(c, ivec3(0), ivec3(31, 31, 15));
+    return unpackHalf2x16(WorldPack[uint(cc.x) + (uint(cc.y) << 5u) + (uint(cc.z) << 10u)]).x;
+}
+
+void sampleRawVec4(vec3 p, vec3 rDir, out float hitT, out vec4 r0, out vec4 r1) {
+    float t = 0.35;
+    hitT = 6.5;
+    vec3 hitPos = p + rDir * 6.5;
+    for (int st = 0; st < 8; ++st) {
+        vec3 q = p + rDir * t;
+        float boxD = min(min(10.0 - abs(q.x), 10.0 - abs(q.y)), 5.5 - abs(q.z));
+        float d = boxD;
+        if (boxD > 0.0) {
+            ivec3 cc = ivec3(
+                clamp((q.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+                clamp((q.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+            );
+            d = min(boxD, sampleGridSdf(cc));
+        }
+        if (d < 0.22) { hitT = t; hitPos = q; break; }
+        t += clamp(d * 0.72, 0.28, 1.35);
+        if (t >= 6.5) break;
+    }
+    if (hitT >= 6.4) {
+        r0 = vec4(-1.0, 0.0, 0.0, 0.0);
+        r1 = vec4(0.0);
+        return;
+    }
+    ivec3 hc = ivec3(
+        clamp((hitPos.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((hitPos.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+        clamp((hitPos.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+    );
+    uint widx = uint(hc.x) + (uint(hc.y) << 5u) + (uint(hc.z) << 10u);
+    vec4 wa   = unpackUnorm4x8(WorldAttr[widx]) * 2.0 - 1.0;
+    float g6  = clamp((sampleGridSdf(hc + ivec3(1, 0, 0)) - sampleGridSdf(hc - ivec3(1, 0, 0))) * 1.5, -1.0, 1.0);
+    float g7  = clamp((sampleGridSdf(hc + ivec3(0, 0, 1)) - sampleGridSdf(hc - ivec3(0, 0, 1))) * 1.5, -1.0, 1.0);
+    r0 = vec4(clamp(1.0 - hitT / 6.5, 0.0, 1.0), unpackHalf2x16(WorldPack[widx]).y, wa.x, wa.y);
+    r1 = vec4(wa.z, wa.w, g6, g7);
+}
+
+vec3 eyeRayDir(float yaw, float pitch, uint packedGene, float gAz, float gEl) {
+    float cy = cos(yaw), sy = sin(yaw);
+    float cp = cos(pitch), sp = sin(pitch);
+    vec3 fwd   = vec3(cp * cy, cp * sy, sp);
+    vec3 right = vec3(sy, -cy, 0.0);
+    vec3 up    = vec3(-sp * cy, -sp * sy, cp);
+    float az = clamp((float(bitfieldExtract(int(packedGene), 0, 8)) / 127.0) * 2.35 + gAz, -2.35, 2.35);
+    float el = clamp((float(bitfieldExtract(int(packedGene), 8, 8)) / 127.0) * 1.25 + gEl, -1.25, 1.25);
+    float ce = cos(el), se = sin(el);
+    return normalize(fwd * (ce * cos(az)) + right * (ce * sin(az)) + up * se);
+}
+
+float fastTanh(float x) {
+    float xc = clamp(x, -3.0, 3.0);
+    float x2 = xc * xc;
+    return xc * (27.0 + x2) / (27.0 + 9.0 * x2);
+}
+
+float eyeCh(float rawv, float kv, float rm, float rv, uint diff_p) {
+    float zc = (rv > 0.0004)
+             ? clamp((rawv - ((diff_p == 1u) ? 0.0 : rm)) * inversesqrt(rv + 4e-4), -3.0, 3.0)
+             : ((abs(kv) > 0.25) ? clamp(rawv, -1.0, 1.0) : 0.0);
+    return kv * zc;
+}
+
+void main() {
+    uint aid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (aid >= 16u) return;
+
+    uint phase = Ctrl[aid].context_phase & 3u;
+    bool gest  = ((pc.pad1 >> 16u) & 1u) != 0u;
+    if (phase < 2u && !gest) return;
+
+    if (lid == 0u) {
+        if (aid == 0u && pc.dream_mode == 0u &&
+            (Ctrl[0].slot_flags & 2u) == 0u && (pc.lr > 0.0 || RawSt.probe_samples < 32u)) {
+            vec3 p0 = Body[0].pos_yaw.xyz;
+            uint sseed = Ctrl[0].step_seed ^ (pc.phys_step * 747796405u);
+            for (int sck = 0; sck < 2; ++sck) {
+                uint h1 = sseed ^ uint(sck * 0x9E3779B9u);
+                h1 ^= h1 >> 16u; h1 *= 0x7FEB352Du; h1 ^= h1 >> 15u;
+                float dy = (float(int(h1 & 255u)) / 127.5 - 1.0) * 0.45;
+                float dp = (float(int((h1 >> 8u) & 255u)) / 127.5 - 1.0) * 0.45;
+                float cy = cos(Body[0].pos_yaw.w + dy), sy = sin(Body[0].pos_yaw.w + dy);
+                float cp = cos(Body[0].att_meta.x + dp), sp = sin(Body[0].att_meta.x + dp);
+                float sht = 6.5;
+                vec4 sr0, sr1;
+                sampleRawVec4(p0, vec3(cp * cy, cp * sy, sp), sht, sr0, sr1);
+                if (sht < 6.4) {
+                    vec4 m0 = vec4(RawSt.ema_mean[0], RawSt.ema_mean[1], RawSt.ema_mean[2], RawSt.ema_mean[3]);
+                    vec4 m1 = vec4(RawSt.ema_mean[4], RawSt.ema_mean[5], RawSt.ema_mean[6], RawSt.ema_mean[7]);
+                    vec4 v0 = vec4(RawSt.ema_var[0],  RawSt.ema_var[1],  RawSt.ema_var[2],  RawSt.ema_var[3]);
+                    vec4 v1 = vec4(RawSt.ema_var[4],  RawSt.ema_var[5],  RawSt.ema_var[6],  RawSt.ema_var[7]);
+                    vec4 nm0 = clamp(0.985 * m0 + 0.015 * sr0, -2.0, 2.0);
+                    vec4 nm1 = clamp(0.985 * m1 + 0.015 * sr1, -2.0, 2.0);
+                    vec4 d0  = sr0 - nm0, d1 = sr1 - nm1;
+                    vec4 nv0 = clamp(0.985 * v0 + 0.015 * (d0 * d0), 0.0, 4.0);
+                    vec4 nv1 = clamp(0.985 * v1 + 0.015 * (d1 * d1), 0.0, 4.0);
+                    RawSt.ema_mean[0] = nm0.x; RawSt.ema_mean[1] = nm0.y; RawSt.ema_mean[2] = nm0.z; RawSt.ema_mean[3] = nm0.w;
+                    RawSt.ema_mean[4] = nm1.x; RawSt.ema_mean[5] = nm1.y; RawSt.ema_mean[6] = nm1.z; RawSt.ema_mean[7] = nm1.w;
+                    RawSt.ema_var[0]  = nv0.x; RawSt.ema_var[1]  = nv0.y; RawSt.ema_var[2]  = nv0.z; RawSt.ema_var[3]  = nv0.w;
+                    RawSt.ema_var[4]  = nv1.x; RawSt.ema_var[5]  = nv1.y; RawSt.ema_var[6]  = nv1.z; RawSt.ema_var[7]  = nv1.w;
+                    RawSt.probe_samples += 1u;
+                }
+            }
+        }
+        s_rm0 = vec4(RawSt.ema_mean[0], RawSt.ema_mean[1], RawSt.ema_mean[2], RawSt.ema_mean[3]);
+        s_rm1 = vec4(RawSt.ema_mean[4], RawSt.ema_mean[5], RawSt.ema_mean[6], RawSt.ema_mean[7]);
+        s_rv0 = vec4(RawSt.ema_var[0],  RawSt.ema_var[1],  RawSt.ema_var[2],  RawSt.ema_var[3]);
+        s_rv1 = vec4(RawSt.ema_var[4],  RawSt.ema_var[5],  RawSt.ema_var[6],  RawSt.ema_var[7]);
+        s_gaze = vec2(Exec[aid].gaze_az, Exec[aid].gaze_el);
+        s_wch0 = vec4(Wishes[aid].ch_gain[0], Wishes[aid].ch_gain[1], Wishes[aid].ch_gain[2], Wishes[aid].ch_gain[3]);
+        s_wch1 = vec4(Wishes[aid].ch_gain[4], Wishes[aid].ch_gain[5], Wishes[aid].ch_gain[6], Wishes[aid].ch_gain[7]);
+        s_wdyn = vec4(Wishes[aid].dyn_warp[0], Wishes[aid].dyn_warp[1], Wishes[aid].dyn_warp[2], Wishes[aid].dyn_warp[3]);
+    }
+    barrier();
+
+    uint n_eyes = min(DenseEyeCounts[aid], 128u);
+    if (lid >= n_eyes) return;
+
+    PrismDenseEye de = DenseEyes[aid * 128u + lid];
+    uint idx     = aid * 32768u + de.voxel_idx;
+    uint diff_p  = de.eye_flags & 1u;
+    bool eyeProt = ((de.eye_flags >> 2u) & 1u) != 0u;
+    uint eyeOwn  = (de.eye_flags >> 3u) & 3u;
+
+    uint packedEye = 0u;
+    if (!(eyeOwn != 0u && eyeOwn != phase) && !(gest && eyeProt) && eyeOwn == phase && phase >= 2u) {
+        float stim = 0.0, surprise = 0.0;
+        if (pc.dream_mode == 0u && (Ctrl[aid].slot_flags & 2u) == 0u) {
+            vec3 p    = Body[aid].pos_yaw.xyz;
+            float gAz = s_gaze.x;
+            float gEl = s_gaze.y;
+            vec3 rDir = eyeRayDir(Body[aid].pos_yaw.w, Body[aid].att_meta.x, de.w_local_packed, gAz, gEl);
+            float hitT = 6.5;
+            vec4 rv0, rv1;
+            sampleRawVec4(p, rDir, hitT, rv0, rv1);
+            if (diff_p == 1u) {
+                float yaw2 = Body[aid].pos_yaw.w + (((de.seed_hash & 1u) != 0u) ? 0.14 : 0.0);
+                float pit2 = Body[aid].att_meta.x + (((de.seed_hash & 1u) == 0u) ? 0.14 : 0.0);
+                float hitT2 = 6.5;
+                vec4 rv20, rv21;
+                sampleRawVec4(p, eyeRayDir(yaw2, pit2, de.w_local_packed, gAz, gEl), hitT2, rv20, rv21);
+                rv0 -= 0.7 * rv20;
+                rv1 -= 0.7 * rv21;
+            }
+            uint lo = de.eye_lat_lo, hi = de.eye_lat_hi;
+            float dotVal = 0.0;
+            dotVal += eyeCh(rv0.x, float(bitfieldExtract(int(lo),  0, 8)) / 127.0, s_rm0.x, s_rv0.x, diff_p);
+            dotVal += eyeCh(rv0.y, float(bitfieldExtract(int(lo),  8, 8)) / 127.0, s_rm0.y, s_rv0.y, diff_p);
+            dotVal += eyeCh(rv0.z, float(bitfieldExtract(int(lo), 16, 8)) / 127.0, s_rm0.z, s_rv0.z, diff_p);
+            dotVal += eyeCh(rv0.w, float(bitfieldExtract(int(lo), 24, 8)) / 127.0, s_rm0.w, s_rv0.w, diff_p);
+            dotVal += eyeCh(rv1.x, float(bitfieldExtract(int(hi),  0, 8)) / 127.0, s_rm1.x, s_rv1.x, diff_p);
+            dotVal += eyeCh(rv1.y, float(bitfieldExtract(int(hi),  8, 8)) / 127.0, s_rm1.y, s_rv1.y, diff_p);
+            dotVal += eyeCh(rv1.z, float(bitfieldExtract(int(hi), 16, 8)) / 127.0, s_rm1.z, s_rv1.z, diff_p);
+            dotVal += eyeCh(rv1.w, float(bitfieldExtract(int(hi), 24, 8)) / 127.0, s_rm1.w, s_rv1.w, diff_p);
+
+            stim     = clamp(fastTanh(1.15 * dotVal), -1.0, 1.0);
+            if (isnan(stim) || isinf(stim)) stim = 0.0;
+            surprise = clamp(stim - de.trace, -2.0, 2.0);
+            if (isnan(surprise) || isinf(surprise)) surprise = 0.0;
+        } else if (pc.dream_mode != 0u) {
+            // Lucid Wish-Driven REM: synthesize retina drive from memory trace + motor efference + Wish ch_gain!
+            uint  lo = de.eye_lat_lo, hi = de.eye_lat_hi;
+            vec4  k0 = vec4(bitfieldExtract(int(lo), 0, 8), bitfieldExtract(int(lo), 8, 8),
+                            bitfieldExtract(int(lo), 16, 8), bitfieldExtract(int(lo), 24, 8)) / 127.0;
+            vec4  k1 = vec4(bitfieldExtract(int(hi), 0, 8), bitfieldExtract(int(hi), 8, 8),
+                            bitfieldExtract(int(hi), 16, 8), bitfieldExtract(int(hi), 24, 8)) / 127.0;
+            float ph = float(pc.phys_step) * 0.27 + float(de.seed_hash & 255u) * 0.0245;
+            vec4  m4 = vec4(Motor[aid].axis[0], Motor[aid].axis[2], Motor[aid].axis[4], Motor[aid].axis[5]);
+            float eff_drive = dot(m4, s_wdyn) * 0.45 + 0.35 * sin(ph + s_gaze.x * 2.0);
+            float wish_bias = dot(k0, (s_wch0 - vec4(1.0))) + dot(k1, (s_wch1 - vec4(1.0)));
+            stim     = clamp(fastTanh(1.25 * de.trace + 1.65 * wish_bias + 0.55 * eff_drive), -1.0, 1.0);
+            if (isnan(stim) || isinf(stim)) stim = 0.0;
+            surprise = clamp(stim - de.trace, -2.0, 2.0);
+            if (isnan(surprise) || isinf(surprise)) surprise = 0.0;
+        }
+        Pool[idx].act      = stim;
+        Pool[idx].pred_err = surprise;
+        packedEye          = packHalf2x16(vec2(stim, surprise));
+    }
+    HotB[idx] = packedEye;
+}
+

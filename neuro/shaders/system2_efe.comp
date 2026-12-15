@@ -1,0 +1,488 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "prism_io_bus.glsl"
+
+// 1 workgroup per agent (gl_WorkGroupID.x = aid 0..15), subgroup-gnostic down to MIN_SG = 4
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct PrismCriticState {
+    float p5;
+    float p95;
+    float v_hat;
+    float last_rpe;
+    float gamma_pol;
+    float u_ood;
+    float i_gain;
+    float best_efe;
+    uint  best_branch;
+    uint  sys2_triggers;
+    uint  sys2_steps_total;
+    uint  wish_count;
+    float traced_err;
+    float regret_ema;
+    float pad0;
+    float pad1;
+};
+
+struct PrismDreamBranch {
+    uint  trial_u_pack[8]; // 16 x snorm16 packed into 8 uints (32 B)
+    float rollout_val;
+    float rollout_unc;
+    float rollout_epistemic;
+    uint  steps_run;
+    uint  macro_gaze_meta[4];
+};
+
+struct PrismWish {
+    float ch_gain[8];
+    float dyn_warp[4];
+    float eff_grad[2];
+    float delta_v_gain;
+    uint  origin_id;
+};
+
+// Binding 0: Exact 4.0 KB DreamerV3 Critic (128 taps x 16 bins x fp16 = 1024 uints)
+layout(std430, set = 0, binding = 0) coherent buffer BufCriticW  { uint             CriticW[];  };
+layout(std430, set = 0, binding = 1) coherent buffer BufCriticSt { PrismCriticState CSt[];      };
+layout(std430, set = 0, binding = 2) coherent buffer BufDreamBr  { PrismDreamBranch Branches[]; };
+layout(std430, set = 0, binding = 3) coherent buffer BufWish     { PrismWish        Wishes[];   };
+layout(std430, set = 0, binding = 4) readonly buffer BufHotB     { uint             HotB[];     };
+layout(std430, set = 0, binding = 5) readonly buffer BufPcStats  { vec4             PcStats[];  };
+
+struct PrismExecState {
+    float gaze_az;
+    float gaze_el;
+    float alpha_lock;
+    float fovea_gain;
+    float macro_u[6];
+    uint  macro_ttl;
+    uint  macro_sym;
+    uint  neuromod_s8x4;
+    uint  macro_commits;
+    uint  macro_aborts;
+    uint  ndp_births;
+};
+
+layout(std430, set = 0, binding = 6) coherent buffer BufExec { PrismExecState Exec[]; };
+
+layout(push_constant) uniform Sys2Push {
+    uint  phys_step;
+    uint  mode;       // 0 = Plan (System-2 EFE + Sophisticated Inference), 1 = Learn Critic + Wish
+    uint  dream_mode;
+    uint  is_gest;
+    float lr;
+    float beta_amb;   // Default 0.35
+} pc;
+
+shared float s_feat[128];
+shared float s_unc[128];
+shared float s_part[4][16];
+shared float s_core_logits[16];  // sum_{i=0..121} feat[i] * W[i, bin] computed ONCE!
+shared float s_motor_w[6][16];   // 384 B motor readout weights cached in LDS!
+shared float s_logits[16];
+shared float s_probs[16];
+shared float s_base_u[6];
+shared float s_cand_u[4][6];
+shared float s_efe[4];
+shared float s_vhat[4];
+shared float s_igain[4];
+shared float s_uood[4];
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float symlog(float x) {
+    float a = abs(x);
+    return sign(x) * log(1.0 + a);
+}
+
+float symexp(float z) {
+    float c = clamp(z, -6.0, 6.0);
+    return sign(c) * (exp(abs(c)) - 1.0);
+}
+
+float bin_center(uint m) {
+    return -4.0 + (8.0 / 15.0) * float(m);
+}
+
+// Deterministic 128 readout taps inside dense active cortex core X=[8..11], Y=[8..22], Z=[10..19]
+uint tap_voxel(uint t) {
+    uint x = 8u + (t & 3u);
+    uint y = 8u + ((t >> 2u) & 7u) * 2u;
+    uint z = 10u + ((t >> 5u) & 3u) * 3u;
+    return x + (y << 5u) + (z << 10u);
+}
+
+// Step A: Precompute 122-tap cortical logits + cache 6x16 motor weights ONCE per step!
+void precompute_critic_core(uint lid) {
+    uint bin       = lid & 15u;
+    uint slice     = lid >> 4u; // 0..3 -> 32 features per slice
+    uint i0        = slice * 32u;
+    uint i1        = min(i0 + 32u, 122u);
+    uint half_pair = bin >> 1u;
+    bool hi_half   = ((bin & 1u) != 0u);
+
+    float acc = 0.0;
+    for (uint i = i0; i < i1; ++i) {
+        vec2 w2 = unpackHalf2x16(CriticW[i * 8u + half_pair]);
+        acc += s_feat[i] * (hi_half ? w2.y : w2.x);
+    }
+    s_part[slice][bin] = acc;
+
+    // Cache 6x16 motor weights into LDS (384 B) in parallel across 64 lanes
+    if (slice < 3u) {
+        uint ax0 = slice * 2u;
+        uint ax1 = ax0 + 1u;
+        vec2 wm0 = unpackHalf2x16(CriticW[(122u + ax0) * 8u + half_pair]);
+        vec2 wm1 = unpackHalf2x16(CriticW[(122u + ax1) * 8u + half_pair]);
+        s_motor_w[ax0][bin] = hi_half ? wm0.y : wm0.x;
+        s_motor_w[ax1][bin] = hi_half ? wm1.y : wm1.x;
+    }
+    barrier();
+
+    if (lid < 16u) {
+        float lg = s_part[0][lid] + s_part[1][lid] + s_part[2][lid] + s_part[3][lid];
+        s_core_logits[lid] = (isnan(lg) || isinf(lg)) ? 0.0 : clamp(lg, -20.0, 20.0);
+    }
+    barrier();
+}
+
+// Step B: Single-lane O(6x16) LDS evaluation for ANY motor vector u[6] (ZERO VRAM reads, ZERO barriers!)
+void eval_critic_fast_lane0(float u[6], out float out_vhat, out float out_ent) {
+    float lg[16];
+    float mx = -1e9;
+    for (uint m = 0u; m < 16u; ++m) {
+        float v = s_core_logits[m]
+                + u[0] * s_motor_w[0][m] + u[1] * s_motor_w[1][m]
+                + u[2] * s_motor_w[2][m] + u[3] * s_motor_w[3][m]
+                + u[4] * s_motor_w[4][m] + u[5] * s_motor_w[5][m];
+        v = (isnan(v) || isinf(v)) ? 0.0 : clamp(v, -20.0, 20.0);
+        lg[m] = v;
+        mx = max(mx, v);
+    }
+    float sum_e = 0.0;
+    for (uint m = 0u; m < 16u; ++m) {
+        float e = exp(clamp(lg[m] - mx, -30.0, 0.0));
+        s_probs[m] = e;
+        sum_e += e;
+    }
+    float inv_s = 1.0 / max(sum_e, 1e-6);
+    float expected_z = 0.0;
+    float ent = 0.0;
+    for (uint m = 0u; m < 16u; ++m) {
+        float pm = s_probs[m] * inv_s;
+        s_probs[m] = pm;
+        expected_z += pm * bin_center(m);
+        if (pm > 1e-6) ent -= pm * log(pm);
+    }
+    out_vhat = symexp(expected_z);
+    out_ent  = ent * (1.0 / 2.7725887);
+}
+
+void main() {
+    uint aid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (aid >= 16u) return;
+
+    uint phase = Ctrl[aid].context_phase & 3u;
+    // Strict Subcortex protection: 0.000% interference on legacy phases!
+    if (phase < 2u && pc.is_gest == 0u && pc.dream_mode == 0u) {
+        return;
+    }
+
+    uint base = aid * 32768u;
+
+    // 1. Load 128 readout taps + motor effector state into shared memory
+    for (uint k = 0u; k < 2u; ++k) {
+        uint t = lid + k * 64u;
+        if (t < 122u) {
+            uint vox = base + tap_voxel(t);
+            float a  = unpackHalf2x16(HotB[vox]).x;
+            vec4 pcs = PcStats[vox];
+            s_feat[t] = (isnan(a) || isinf(a)) ? 0.0 : clamp(a, -1.0, 1.0);
+            s_unc[t]  = (isnan(pcs.x) || isinf(pcs.x)) ? 0.0 : clamp(pcs.x, 0.0, 2.0);
+        } else {
+            uint ax = t - 122u;
+            float mv = Motor[aid].axis[ax];
+            s_feat[t] = (isnan(mv) || isinf(mv)) ? 0.0 : clamp(mv * 2.5, -2.5, 2.5);
+            s_unc[t]  = 0.0;
+        }
+    }
+    if (lid < 6u) {
+        float mv = Motor[aid].axis[lid];
+        s_base_u[lid] = (isnan(mv) || isinf(mv)) ? 0.0 : clamp(mv, -1.0, 1.0);
+    }
+    barrier();
+
+    // Precompute 122-tap cortical logits + 6x16 motor weights ONCE
+    precompute_critic_core(lid);
+
+    // =========================================================================
+    // MODE 0: FACTORIZED SYSTEM-2 EFE + 1-STEP SOPHISTICATED INFERENCE
+    // =========================================================================
+    if (pc.mode == 0u) {
+        float local_unc = 0.0;
+        for (uint i = lid; i < 122u; i += 64u) local_unc += s_unc[i];
+        float sg_u = subgroupAdd(local_unc);
+        if (subgroupElect()) s_part[0][gl_SubgroupID] = sg_u;
+        barrier();
+
+        if (lid != 0u) return;
+
+        float mean_unc = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) mean_unc += s_part[0][s];
+        mean_unc = clamp(mean_unc / 122.0, 0.0, 2.0);
+        if ((Ctrl[aid].slot_flags & 1u) != 0u) mean_unc = 0.0;
+
+        float bu_scaled[6];
+        for (uint ax = 0u; ax < 6u; ++ax) bu_scaled[ax] = clamp(s_base_u[ax] * 2.5, -2.5, 2.5);
+
+        float base_v = 0.0, base_ent = 0.0;
+        eval_critic_fast_lane0(bu_scaled, base_v, base_ent);
+
+        PrismCriticState st = CSt[aid];
+        float gamma_pol = (st.gamma_pol > 0.1) ? clamp(st.gamma_pol, 0.35, 3.0) : 1.0;
+
+        // F2 Active Macro-Action check (interruptible ONLY on sharp negative RPE or high OOD)
+        PrismExecState ex = Exec[aid];
+        if (ex.macro_ttl > 0u && pc.dream_mode == 0u) {
+            bool abort_macro = (st.last_rpe < -0.35) || (mean_unc > 0.35);
+            if (abort_macro) {
+                ex.macro_ttl     = 0u;
+                ex.macro_aborts += 1u;
+                ex.alpha_lock    = max(0.0, ex.alpha_lock * 0.45);
+                Exec[aid]        = ex;
+            } else {
+                ex.macro_ttl -= 1u;
+                ex.alpha_lock = min(1.0, ex.alpha_lock + 0.12);
+                ex.fovea_gain = clamp(1.0 + 0.45 * ex.alpha_lock, 1.0, 1.6);
+                if ((Ctrl[aid].slot_flags & 1u) == 0u) {
+                    float m_blend = 0.14 * (1.0 - 0.35 * ex.alpha_lock);
+                    for (uint ax = 0u; ax < 6u; ++ax) {
+                        float mv = mix(s_base_u[ax], ex.macro_u[ax], m_blend);
+                        Motor[aid].axis[ax] = (isnan(mv) || isinf(mv)) ? s_base_u[ax] : clamp(mv, -1.0, 1.0);
+                    }
+                }
+                Exec[aid]            = ex;
+                CSt[aid].v_hat       = base_v;
+                CSt[aid].u_ood       = base_ent;
+                CSt[aid].i_gain      = mean_unc;
+                CSt[aid].best_efe    = base_v;
+                return;
+            }
+        }
+
+        bool trigger_sys2 = (pc.dream_mode != 0u)
+                         || (st.last_rpe < -0.15)
+                         || (mean_unc > 0.18)
+                         || (base_ent > 0.90);
+
+        if (!trigger_sys2) {
+            CSt[aid].v_hat       = base_v;
+            CSt[aid].u_ood       = base_ent;
+            CSt[aid].i_gain      = mean_unc;
+            CSt[aid].best_efe    = base_v;
+            CSt[aid].best_branch = 0u;
+            return;
+        }
+
+        // Horizon h=1: evaluate all K=4 branches in pure LDS registers!
+        for (uint k = 0u; k < 4u; ++k) {
+            float u_raw[6], u_sc[6];
+            float du2 = 0.0;
+            for (uint ax = 0u; ax < 6u; ++ax) {
+                float u = s_base_u[ax];
+                if (k > 0u) {
+                    uint h  = hash32(Ctrl[aid].step_seed ^ (k * 0x9E3779B9u) ^ (ax * 747796405u) ^ (pc.phys_step * 131u));
+                    float d = (float(int(h & 255u)) / 127.5 - 1.0) * (0.28 + 0.12 * float(k));
+                    u = clamp(u + d, -1.0, 1.0);
+                }
+                u_raw[ax]       = u;
+                u_sc[ax]        = clamp(u * 2.5, -2.5, 2.5);
+                s_cand_u[k][ax] = u;
+                float dd = u - s_base_u[ax];
+                du2 += dd * dd;
+            }
+            float vk = 0.0, entk = 0.0;
+            eval_critic_fast_lane0(u_sc, vk, entk);
+            float ig   = mean_unc * (1.0 + 0.45 * sqrt(du2));
+            float uood = entk + 0.10 * du2;
+            float efe  = vk + (1.0 / gamma_pol) * ig - pc.beta_amb * uood;
+            s_vhat[k]  = vk;
+            s_igain[k] = ig;
+            s_uood[k]  = uood;
+            s_efe[k]   = (isnan(efe) || isinf(efe)) ? -10.0 : efe;
+        }
+
+        // 1-Step Sophisticated Inference: keep top 2 leaders, prune 2 worst
+        uint lead0 = 0u, lead1 = 1u;
+        if (s_efe[1] > s_efe[0]) { lead0 = 1u; lead1 = 0u; }
+        for (uint k = 2u; k < 4u; ++k) {
+            if (s_efe[k] > s_efe[lead0])      { lead1 = lead0; lead0 = k; }
+            else if (s_efe[k] > s_efe[lead1]) { lead1 = k; }
+        }
+
+        // Expand ONLY the 2 leaders across h=2..4 (0 VRAM reads, 0 barriers!)
+        uint leaders[2] = uint[2](lead0, lead1);
+        for (uint li = 0u; li < 2u; ++li) {
+            uint k = leaders[li];
+            float disc = 0.95;
+            for (uint h = 2u; h <= 4u; ++h) {
+                float uh_sc[6];
+                for (uint ax = 0u; ax < 6u; ++ax) {
+                    uh_sc[ax] = clamp(mix(s_base_u[ax], s_cand_u[k][ax], disc) * 2.5, -2.5, 2.5);
+                }
+                float vh = 0.0, enth = 0.0;
+                eval_critic_fast_lane0(uh_sc, vh, enth);
+                float efe_h = vh + (1.0 / gamma_pol) * (s_igain[k] * disc) - pc.beta_amb * enth;
+                s_vhat[k]  = 0.70 * s_vhat[k] + 0.30 * vh;
+                s_efe[k]  += 0.25 * disc * ((isnan(efe_h) || isinf(efe_h)) ? 0.0 : efe_h);
+                disc *= 0.95;
+            }
+        }
+
+        uint win = (s_efe[lead1] > s_efe[lead0]) ? lead1 : lead0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint bi = aid * 4u + k;
+            for (uint w = 0u; w < 3u; ++w) {
+                Branches[bi].trial_u_pack[w] = packSnorm2x16(vec2(s_cand_u[k][w * 2u], s_cand_u[k][w * 2u + 1u]));
+            }
+            for (uint w = 3u; w < 8u; ++w) Branches[bi].trial_u_pack[w] = 0u;
+            Branches[bi].rollout_val       = s_vhat[k];
+            Branches[bi].rollout_unc       = s_uood[k];
+            Branches[bi].rollout_epistemic = s_igain[k];
+            Branches[bi].steps_run         = (k == lead0 || k == lead1) ? 4u : 1u;
+        }
+
+        if (win != 0u && (s_efe[win] > s_efe[0] + 0.04) && (Ctrl[aid].slot_flags & 1u) == 0u) {
+            for (uint ax = 0u; ax < 6u; ++ax) {
+                float m_new = mix(s_base_u[ax], s_cand_u[win][ax], 0.22);
+                Motor[aid].axis[ax] = (isnan(m_new) || isinf(m_new)) ? s_base_u[ax] : clamp(m_new, -1.0, 1.0);
+            }
+        }
+        if (win != 0u && (s_efe[win] > s_efe[0] + 0.045)) {
+            for (uint ax = 0u; ax < 6u; ++ax) ex.macro_u[ax] = s_cand_u[win][ax];
+            ex.macro_ttl      = 4u + (win & 3u);
+            ex.macro_sym      = 1u + ((win * 3u + uint(abs(s_cand_u[win][0]) * 4.0)) % 15u);
+            ex.macro_commits += 1u;
+            float damp        = 1.0 - 0.65 * clamp(ex.alpha_lock, 0.0, 1.0);
+            ex.gaze_az        = clamp(mix(ex.gaze_az, 0.45 * s_cand_u[win][0], damp), -0.65, 0.65);
+            ex.gaze_el        = clamp(mix(ex.gaze_el, 0.30 * s_cand_u[win][2], damp), -0.38, 0.38);
+            ex.alpha_lock     = clamp(ex.alpha_lock + 0.20, 0.0, 1.0);
+            ex.fovea_gain     = clamp(1.0 + 0.45 * ex.alpha_lock, 1.0, 1.6);
+            Exec[aid]         = ex;
+        }
+
+        float reg = max(0.0, s_efe[win] - s_efe[0]);
+        CSt[aid].v_hat             = s_vhat[win];
+        CSt[aid].u_ood             = s_uood[win];
+        CSt[aid].i_gain            = s_igain[win];
+        CSt[aid].best_efe          = s_efe[win];
+        CSt[aid].best_branch       = win;
+        CSt[aid].sys2_triggers    += 1u;
+        CSt[aid].sys2_steps_total += 10u;
+        CSt[aid].regret_ema        = 0.96 * CSt[aid].regret_ema + 0.04 * reg;
+        return;
+    }
+
+    // =========================================================================
+    // MODE 1: DREAMERV3 4 KB CRITIC UPDATE + AFFECTIVE CHARGE + WISH ENGINE
+    // =========================================================================
+    float raw_r = Ctrl[aid].reward;
+    if (isnan(raw_r) || isinf(raw_r)) raw_r = 0.0;
+
+    if (lid == 0u) {
+        float bu_scaled[6];
+        for (uint ax = 0u; ax < 6u; ++ax) bu_scaled[ax] = clamp(s_base_u[ax] * 2.5, -2.5, 2.5);
+        float cur_v = 0.0, cur_ent = 0.0;
+        eval_critic_fast_lane0(bu_scaled, cur_v, cur_ent);
+        PrismCriticState st = CSt[aid];
+        // 1. Online Quantile Norm (p5 / p95) for scale-invariant 0.01x..100x rewards
+        float p5  = st.p5;
+        float p95 = (st.p95 > st.p5 + 0.01) ? st.p95 : (st.p5 + 1.0);
+        float q_lr = 0.015;
+        p5  += q_lr * ((raw_r < p5)  ? -0.95 :  0.05) * max(abs(raw_r - p5),  0.1);
+        p95 += q_lr * ((raw_r > p95) ?  0.95 : -0.05) * max(abs(raw_r - p95), 0.1);
+        if (p95 < p5 + 0.5) p95 = p5 + 0.5;
+        st.p5  = clamp(p5,  -100.0, 100.0);
+        st.p95 = clamp(p95, -100.0, 100.0);
+
+        float q_scale = max(st.p95 - st.p5, 1.0);
+        float r_norm  = clamp(raw_r / q_scale, -50.0, 50.0);
+        float target  = clamp(r_norm + 0.92 * cur_v, -50.0, 50.0);
+        float rpe     = clamp(target - st.v_hat, -20.0, 20.0);
+        float traced  = abs(rpe);
+
+        // 2. Affective Charge: adaptive policy precision gamma_pol
+        float gp = (st.gamma_pol > 0.1) ? st.gamma_pol : 1.0;
+        if (rpe < -0.05)      gp = clamp(gp * 0.96, 0.35, 3.0);
+        else if (rpe >  0.05) gp = clamp(gp * 1.02, 0.35, 3.0);
+
+        st.last_rpe   = rpe;
+        st.gamma_pol  = gp;
+        st.traced_err = 0.94 * st.traced_err + 0.06 * traced;
+
+        // 3. Anti-Collapse Wish Engine: Regret + TRACED + Solvability/Triviality band [0.08..2.20]
+        if (st.traced_err >= 0.08 && st.traced_err <= 2.20 && st.regret_ema > 0.004) {
+            PrismWish w = Wishes[aid];
+            for (uint c = 0u; c < 8u; ++c) {
+                w.ch_gain[c] = clamp(0.95 * w.ch_gain[c] + 0.05 * (1.0 + 0.35 * s_unc[c * 12u]), 0.5, 2.0);
+            }
+            for (uint d = 0u; d < 4u; ++d) {
+                w.dyn_warp[d] = clamp(0.95 * w.dyn_warp[d] + 0.05 * s_base_u[d], -1.0, 1.0);
+            }
+            w.eff_grad[0]  = st.traced_err;
+            w.eff_grad[1]  = st.regret_ema;
+            w.delta_v_gain = st.regret_ema * (1.0 / (1.0 + st.traced_err));
+            w.origin_id    = (pc.phys_step << 4u) | aid;
+            Wishes[aid]    = w;
+            st.wish_count += 1u;
+        }
+
+        float nm_da  = clamp(rpe * 0.50, -1.0, 1.0);
+        float nm_ach = clamp(st.i_gain * 3.0 - 0.25, -1.0, 1.0);
+        float nm_ne  = clamp(traced * 1.35 - 0.35, -1.0, 1.0);
+        float nm_sht = clamp((gp - 1.0) * 0.65, -1.0, 1.0);
+        Exec[aid].neuromod_s8x4 = packSnorm4x8(vec4(nm_da, nm_ach, nm_ne, nm_sht));
+
+        CSt[aid] = st;
+        // Broadcast symlog target to all lanes for race-free 4 KB Critic update
+        s_logits[0] = clamp(symlog(target), -4.0, 4.0);
+    }
+    barrier();
+
+    // 4. Exact DreamerV3 twohot weight update on shared 4.0 KB Critic (aid == 2u -> zero data races!)
+    if (aid == 2u && pc.lr > 0.0 && (Ctrl[aid].slot_flags & 1u) == 0u) {
+        float z_tgt = s_logits[0];
+        float pos   = (z_tgt + 4.0) * (15.0 / 8.0);
+        uint  k0    = min(uint(floor(pos)), 14u);
+        float frac  = clamp(pos - float(k0), 0.0, 1.0);
+
+        float grad[16];
+        for (uint m = 0u; m < 16u; ++m) {
+            float th = (m == k0) ? (1.0 - frac) : ((m == k0 + 1u) ? frac : 0.0);
+            grad[m]  = clamp(th - s_probs[m], -1.0, 1.0); // Physically bounded [-1, +1]!
+        }
+
+        float c_lr = clamp(pc.lr * 0.015, 0.0005, 0.012);
+        for (uint f_idx = lid; f_idx < 128u; f_idx += 64u) {
+            float fv = s_feat[f_idx];
+            if (abs(fv) < 1e-4) continue;
+            uint row = f_idx * 8u;
+            for (uint p = 0u; p < 8u; ++p) {
+                vec2 w2 = unpackHalf2x16(CriticW[row + p]);
+                w2.x = clamp(w2.x * 0.9995 + c_lr * grad[p * 2u]      * fv, -2.5, 2.5);
+                w2.y = clamp(w2.y * 0.9995 + c_lr * grad[p * 2u + 1u] * fv, -2.5, 2.5);
+                if (isnan(w2.x) || isinf(w2.x)) w2.x = 0.0;
+                if (isnan(w2.y) || isinf(w2.y)) w2.y = 0.0;
+                CriticW[row + p] = packHalf2x16(w2);
+            }
+        }
+    }
+}

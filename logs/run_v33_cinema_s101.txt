@@ -1,0 +1,21 @@
+[PRISM-NEURO-VOX v3.3 360-RADAR + LIVE SPLIT] GPU: AMD Radeon R7 M360 (RADV ICELAND) (type=2, tsPeriod=37.04 ns) | seed=101 | steps=10240+0 | max=320
+[BASELINE_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=0 | Cols=192 (DynAst=5) | AvgReward=-1.895 | AvgClr=1.18
+[BEFORE 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 0 | Cols=54(S:49,D: 5) | Path3D= 72.8 | ZSpan= 0.3 | Vol3D=    91 | Slalom= 7 | -> 2D_FLAT_FLYER
+  ep1: Goals= 0 | Cols=58(S:58,D: 0) | Path3D= 71.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom=14 | -> 2D_FLAT_FLYER
+  ep2: Goals= 0 | Cols=49(S:49,D: 0) | Path3D= 73.4 | ZSpan= 0.0 | Vol3D=     0 | Slalom= 0 | -> 2D_FLAT_FLYER
+  ep3: Goals= 0 | Cols=31(S:31,D: 0) | Path3D= 74.2 | ZSpan= 0.0 | Vol3D=     0 | Slalom=15 | -> 2D_FLAT_FLYER
+[TRAINED_3D] Frozen 4-Ep 3D Eval (1024 steps, lr=0, eps=0) | Goals=2 | Cols=40 (DynAst=16) | AvgReward=-0.396 | AvgClr=1.41
+[AFTER 3D TRAJ AUDIT] Per-episode 6-DoF flight forensics (256 phys steps/ep):
+  ep0: Goals= 1 | Cols= 8(S: 3,D: 5) | Path3D= 78.8 | ZSpan= 6.1 | Vol3D=   628 | Slalom= 7 | -> 3D_NAVIGATOR
+  ep1: Goals= 0 | Cols=10(S: 4,D: 6) | Path3D= 77.6 | ZSpan= 3.6 | Vol3D=   708 | Slalom=13 | -> 3D_DRIFTER
+  ep2: Goals= 1 | Cols=16(S:11,D: 5) | Path3D= 79.0 | ZSpan= 7.6 | Vol3D=  1737 | Slalom=22 | -> 3D_DRIFTER
+  ep3: Goals= 0 | Cols= 6(S: 6,D: 0) | Path3D= 77.2 | ZSpan= 4.7 | Vol3D=   906 | Slalom=18 | -> 3D_EXPLORER
+[TOPOLOGY STAGE1] Layers X4..X9: [12 | 47, 56, 78, 79 | 6] | Axons(to_in=204, internal=289) | RelayBias(0:92, +:19, mid:51, deep:98)
+[VERIFY STAGE1] Active=278 (stats=278) | LongAxons=493 | NaN/Inf=0 | 100% PASS
+[RENDER BRAIN 1080P] SAVED -> logs/pictures/v33_cinema_s101_1_trained_brain.png | GPU=11.08 ms | Active=278
+[RENDER 3D FLIGHT 1080P] SAVED -> logs/pictures/v33_cinema_s101_1_trained_flight3d.png (1920x1080, 1024 pts)
+[KEYFRAME SPLIT 1080P] SAVED -> logs/pictures/v33_cinema_s101_split_f085.png (ep0, G=1, C=0, Dyn=0)
+[KEYFRAME SPLIT 1080P] SAVED -> logs/pictures/v33_cinema_s101_split_f170.png (ep0, G=1, C=1, Dyn=0)
+[VIDEO SPLIT 1080P] SAVED -> logs/pictures/prism_v33_live_split_s101_1080p.mp4 | ep0 (256 frames, G=1, C=8, Dyn=5) | RenderGPU=5510.2 ms (21.52 ms/frame, 46.5 FPS)
+[V33 SUMMARY] seed=101 | Base(G=0,C=192,Dyn=5) -> Trained3D(G=2,C=40,Dyn=16,R=-0.396,Clr=1.41) | Active=278 | GPU=5028.0 ms (0.491 ms/pstep)

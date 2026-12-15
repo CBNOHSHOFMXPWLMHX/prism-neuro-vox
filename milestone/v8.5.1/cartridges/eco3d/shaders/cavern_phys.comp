@@ -1,0 +1,532 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+#include "prism_io_bus.glsl"
+
+struct EcoAgentMeta {
+    float energy, health, fatigue, warmth;
+    float age_epochs, epistemic_rank, fertility, self_pred_ema;
+    uint  bio_sex, generation, mode_state, alive;
+    uint  food_eaten, food_shared, mates_count, deliberate_ticks;
+    uint  mate_cooldown, shelter_ticks, explore_ticks, held_item;
+    uint  built_cooked, lineage_hash, parent_xx, parent_xy;
+    uint  memorial_timer, sleep_ticks, startle_wakes, pad0;
+};
+
+struct EcoResource {
+    float x, y, z, radius;
+    float biomass, max_biomass, regen_rate;
+    uint  flags;
+};
+
+struct EcoMateEvent {
+    uint mom_slot, dad_slot, step_occurred, fertility_q16;
+};
+
+struct CavernBrick {
+    int   bx, by, bz;
+    uint  gen_version;
+    uint  discovered_epoch;
+    uint  flags;
+    uint  pad0, pad1;
+    uvec2 vox[512];
+};
+
+struct AspectDef {
+    float hardness, dig_energy_cost, dig_fatigue_cost, thermal_emit;
+    float edible_kcal, toxicity, resonance_boost;
+    uint  phys_flags;
+};
+
+struct ReactionRule {
+    uint  mats;   /* low16=mat_a, high16=mat_b */
+    uint  res_fl; /* low16=result_mat, high16=flags */
+    float prob;
+    float energy_delta;
+};
+
+layout(std430, set = 0, binding = 0) coherent buffer BufEcoAgents     { EcoAgentMeta EAgents[]; };
+layout(std430, set = 0, binding = 1) coherent buffer BufEcoRes        { EcoResource  ERes[];    };
+layout(std430, set = 0, binding = 2) coherent buffer BufEcoMates {
+    uint         mate_count;
+    uint         deaths_epoch;
+    uint         births_reserved;
+    uint         pad0;
+    EcoMateEvent mates[16];
+} EMates;
+layout(std430, set = 0, binding = 3) coherent buffer BufEcoSocial {
+    float bond[256];
+    float kin_r[256];
+    uint  help_given_cnt[16];
+    uint  discoverer_helps[16];
+    uint  kin_helps[16];
+    uint  stranger_helps[16];
+    uint  memorial_takes[16];
+    uint  pad[16];
+} Soc;
+layout(std430, set = 0, binding = 4) coherent buffer BufCavernBricks    { CavernBrick  Bricks[];  };
+layout(std430, set = 0, binding = 5) readonly buffer BufCavernHash      { int          BrickHash[4096]; };
+layout(std430, set = 0, binding = 6) readonly buffer BufCavernAspects   { AspectDef    Aspects[256]; };
+layout(std430, set = 0, binding = 7) readonly buffer BufCavernReactions { ReactionRule Reactions[128]; };
+layout(std430, set = 0, binding = 8) coherent buffer BufCavernMask      { uint         DiscoveredMask[8]; };
+
+layout(push_constant) uniform Push {
+    uint  era, phys_step, world_seed, reset_flag;
+    float eps_explore;
+    float burn_scale;
+    float night_phase;
+    uint  reaction_count;
+} pc;
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint unpack_mat_id(uvec2 v) { return v.x & 0xFFu; }
+uint unpack_hp(uvec2 v)     { return (v.x >> 8u) & 0xFFu; }
+
+uint cavern_lookup_brick(ivec3 bc) {
+    uint slot = ((uint(bc.x) * 73856093u) ^ (uint(bc.y) * 19349663u) ^ (uint(bc.z) * 83492791u)) & 4095u;
+    for (uint probe = 0u; probe < 16u; ++probe) {
+        int bi = BrickHash[(slot + probe) & 4095u];
+        if (bi < 0) return 0xFFFFFFFFu;
+        if (Bricks[bi].bx == bc.x && Bricks[bi].by == bc.y && Bricks[bi].bz == bc.z) return uint(bi);
+    }
+    return 0xFFFFFFFFu;
+}
+
+void set_voxel_air(uint b_idx, uint lv) {
+    Bricks[b_idx].vox[lv] = uvec2(0u | (128u << 16u), 0u);
+}
+
+void set_voxel_mat(uint b_idx, uint lv, uint mat_id) {
+    uint hp = clamp(uint(Aspects[mat_id].hardness * 20.0), 16u, 255u);
+    uint fl = ((Aspects[mat_id].phys_flags & 1u) != 0u) ? 1u : 0u;
+    Bricks[b_idx].vox[lv] = uvec2((mat_id & 0xFFu) | (hp << 8u) | (128u << 16u), fl << 24u);
+}
+
+void set_voxel_hp(uint b_idx, uint lv, uint new_hp) {
+    Bricks[b_idx].vox[lv].x = (Bricks[b_idx].vox[lv].x & 0xFFFF00FFu) | ((new_hp & 0xFFu) << 8u);
+}
+
+uint get_mat_at(ivec3 vc) {
+    uint b = cavern_lookup_brick(vc >> 3);
+    if (b == 0xFFFFFFFFu) return 2u; /* Unexplored = solid rock */
+    uint lv = uint(vc.x & 7) + (uint(vc.y & 7) << 3u) + (uint(vc.z & 7) << 6u);
+    return unpack_mat_id(Bricks[b].vox[lv]);
+}
+
+bool check_roof_overload(ivec3 vc) {
+    ivec3 above = vc + ivec3(0, 0, 1);
+    uint m_above = get_mat_at(above);
+    if (m_above == 0u || (Aspects[m_above].phys_flags & 1u) == 0u) return false;
+    if ((Aspects[m_above].phys_flags & 16u) != 0u) return false; /* PHYS_SUPPORT resists cave-in */
+    /* Count air neighbors around roof voxel */
+    uint air_n = 0u;
+    if (get_mat_at(above + ivec3( 1,  0, 0)) == 0u) air_n++;
+    if (get_mat_at(above + ivec3(-1,  0, 0)) == 0u) air_n++;
+    if (get_mat_at(above + ivec3( 0,  1, 0)) == 0u) air_n++;
+    if (get_mat_at(above + ivec3( 0, -1, 0)) == 0u) air_n++;
+    return (air_n >= 3u);
+}
+
+void main() {
+    uint aid = gl_GlobalInvocationID.x;
+    if (aid >= 16u) return;
+
+    EcoAgentMeta ea = EAgents[aid];
+
+    if (aid == 0u) {
+        for (uint r = 0u; r < 64u; ++r) {
+            if ((ERes[r].flags == 1u || ERes[r].flags == 2u) && ERes[r].biomass < ERes[r].max_biomass) {
+                ERes[r].biomass = min(ERes[r].max_biomass, ERes[r].biomass + ERes[r].regen_rate);
+            }
+        }
+    }
+
+    if (pc.reset_flag != 0u) {
+        float ang = float(aid) * 0.3926991 + float(pc.world_seed & 31u) * 0.1;
+        float rad = (ea.epistemic_rank > 0.65) ? 1.8 : 3.6;
+        Body[aid].pos_yaw  = vec4(cos(ang) * rad, sin(ang) * rad, ((aid & 1u) != 0u ? 0.6 : -0.6), ang + 3.14159);
+        Body[aid].att_meta = vec4(0.0, 0.0, 0.0, 1.0);
+        Body[aid].emit0    = vec4(0.0);
+        Body[aid].emit1    = vec4(0.0);
+        Ctrl[aid].context_phase = 3u;
+        Ctrl[aid].slot_flags    = (ea.alive == 0u) ? 1u : 2u;
+        Ctrl[aid].step_seed     = hash32(pc.world_seed ^ (aid * 747796405u + 19u));
+        if (ea.alive != 0u) {
+            ea.warmth = 1.0;
+            ea.health = (ea.health <= 0.0) ? 1.0 : ea.health;
+            ea.memorial_timer = 0u;
+            EAgents[aid] = ea;
+        }
+        return;
+    }
+
+    if (ea.alive == 0u) {
+        if (ea.memorial_timer > 0u) {
+            ea.memorial_timer -= 1u;
+            EAgents[aid].memorial_timer = ea.memorial_timer;
+        }
+        Ctrl[aid].slot_flags = 1u;
+        Ctrl[aid].pad0 = 0u;
+        Ctrl[aid].pad1 = 0u;
+        return;
+    }
+
+    if (ea.mate_cooldown > 0u) ea.mate_cooldown -= 1u;
+
+    float u_yaw   = clamp(0.5 * (Motor[aid].axis[0] + Motor[aid].axis[1]), -1.0, 1.0);
+    float u_pitch = clamp(0.5 * (Motor[aid].axis[2] + Motor[aid].axis[3]), -1.0, 1.0);
+    float u_thr   = clamp(0.5 * (Motor[aid].axis[4] + Motor[aid].axis[5]), -1.0, 1.0);
+
+    vec3  pos   = Body[aid].pos_yaw.xyz;
+    float yaw   = Body[aid].pos_yaw.w + u_yaw * 0.24;
+    float pitch = clamp(Body[aid].att_meta.x + u_pitch * 0.16, -0.85, 0.85);
+    float spd   = (ea.mode_state == 0u) ? (0.14 + 0.16 * max(u_thr, -0.3)) : 0.0;
+    vec3  fwd   = vec3(cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), sin(pitch));
+    vec3  npos  = pos + fwd * spd;
+
+    float wall_pen = 0.0;
+    ivec3 nvc = ivec3(floor(npos));
+    uint nmat = get_mat_at(nvc);
+    if (nmat > 0u && (Aspects[nmat].phys_flags & 1u) != 0u) {
+        npos = pos;
+        wall_pen = -0.18;
+        yaw += 0.65;
+    }
+
+    float bs = max(pc.burn_scale, 0.002);
+    ea.epistemic_rank = max(0.05, ea.epistemic_rank * (1.0 - 0.0078 * bs));
+    ea.self_pred_ema  = mix(ea.self_pred_ema, clamp(Motor[aid].surprise, 0.0, 1.0), 0.05);
+
+    /* Quartz Resonance Scan around agent */
+    float local_res = 0.0;
+    ivec3 avc = ivec3(floor(npos));
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                uint m = get_mat_at(avc + ivec3(dx, dy, dz));
+                if (m > 0u && m < 256u) local_res = max(local_res, Aspects[m].resonance_boost);
+            }
+        }
+    }
+
+    /* Check Cover, Hearths, Huddling */
+    bool  in_cover    = (wall_pen < 0.0);
+    bool  near_hearth = false;
+    for (uint r = 0u; r < 64u; ++r) {
+        uint fl = ERes[r].flags;
+        if (fl < 3u) continue;
+        float d = length(npos - vec3(ERes[r].x, ERes[r].y, ERes[r].z));
+        if (fl == 4u && d < ERes[r].radius + 1.5) in_cover = true;
+        if (fl == 3u && d < 2.8) { in_cover = true; near_hearth = true; }
+    }
+
+    uint  huddle_cnt = 0u;
+    float best_friend_bond = 0.0;
+    for (uint o = 0u; o < 16u; ++o) {
+        if (o == aid || EAgents[o].alive == 0u) continue;
+        float d = length(npos - Body[o].pos_yaw.xyz);
+        if (d < 2.6) huddle_cnt++;
+        if (d < 3.2) best_friend_bond = max(best_friend_bond, Soc.bond[aid * 16u + o]);
+    }
+
+    float cold_exposure = pc.night_phase * (in_cover ? 0.25 : 1.0) * (huddle_cnt > 0u ? 0.40 : 1.0);
+    if (near_hearth) cold_exposure = 0.0;
+    if (cold_exposure > 0.35) {
+        ea.warmth = max(0.0, ea.warmth - 0.00075 * bs * cold_exposure);
+    } else {
+        ea.warmth = min(1.0, ea.warmth + 0.00090 * bs * (1.0 - 0.5 * pc.night_phase));
+        if (pc.night_phase > 0.55 && (in_cover || huddle_cnt > 0u)) ea.shelter_ticks += 1u;
+    }
+
+    float oxy_discount = 1.0 - 0.25 * clamp(best_friend_bond, 0.0, 1.0);
+    float cold_tax     = (ea.warmth < 0.35) ? 1.85 : 1.0;
+    float sleep_disc   = (ea.mode_state != 0u) ? 0.45 : 1.0;
+    float base_burn    = 0.00048 * bs * cold_tax * oxy_discount * sleep_disc;
+    float move_burn    = (ea.mode_state == 0u) ? (0.00028 * abs(u_thr) + 0.00010 * (abs(u_yaw) + abs(u_pitch))) * bs : 0.0;
+    uint  held_mat     = ea.held_item & 0xFFu;
+    float carry_tax    = (held_mat > 0u) ? (0.00018 * bs) : 0.0;
+    float shield_mul   = (held_mat == 96u) ? 0.40 : 1.0;
+    ea.energy -= (base_burn + move_burn + carry_tax);
+
+    /* Decay noise_emit in top 8 bits of held_item */
+    uint noise_u8 = (ea.held_item >> 24u) & 0xFFu;
+    noise_u8 = (noise_u8 > 16u) ? (noise_u8 - 16u) : 0u;
+    ea.held_item = (ea.held_item & 0x00FFFFFFu) | (noise_u8 << 24u);
+
+    if (ea.mode_state == 0u) {
+        ea.fatigue = min(1.0, ea.fatigue + (0.00065 + 0.00025 * abs(u_thr)) * bs);
+        if (ea.fatigue >= 0.98) {
+            ea.mode_state = 2u;
+            ea.health = max(0.0, ea.health - 0.05);
+        } else if (ea.fatigue >= 0.78 && (in_cover || near_hearth || huddle_cnt > 0u || pc.night_phase > 0.45)) {
+            ea.mode_state = 1u;
+        }
+    } else {
+        ea.sleep_ticks += 1u;
+        /* Quiet sanctuary: resting near Quartz / SilenceAbyss clears fatigue faster */
+        ea.fatigue = max(0.0, ea.fatigue - (0.0035 + 0.0040 * local_res) * bs);
+        ea.health  = min(1.0, ea.health + 0.0010 * bs);
+        if (ea.energy < 0.22 || ea.warmth < 0.20) {
+            ea.mode_state = 0u;
+            ea.startle_wakes += 1u;
+        } else if (ea.fatigue <= 0.12) {
+            ea.mode_state = 0u;
+        }
+    }
+
+    if (ea.energy < 0.15 || ea.warmth < 0.15) {
+        ea.health = max(0.0, ea.health - 0.0015 * bs);
+    } else if (ea.energy > 0.55 && ea.warmth > 0.45) {
+        ea.health = min(1.0, ea.health + 0.0004 * bs);
+    }
+
+    float reward = wall_pen;
+    if (ea.energy < 0.35) reward -= 0.16;
+    if (ea.warmth < 0.35) reward -= 0.14;
+    if (pc.night_phase > 0.55 && (in_cover || huddle_cnt > 0u)) reward += 0.05;
+    if (spd > 0.14 && wall_pen == 0.0) {
+        ea.explore_ticks += 1u;
+        reward += 0.015;
+    }
+
+    /* Expensive Digging Action + Tools + Stalker + Aquifer + Pyrite */
+    bool did_dig = false;
+    vec3  dig_pt = npos + fwd * 0.95;
+    ivec3 vc     = ivec3(floor(dig_pt));
+    uint  b_idx  = cavern_lookup_brick(vc >> 3);
+    if (ea.mode_state == 0u && b_idx != 0xFFFFFFFFu && Motor[aid].axis[4] > 0.55 && ea.energy > 0.22 && ea.fatigue < 0.92) {
+        uint lv  = uint(vc.x & 7) + (uint(vc.y & 7) << 3u) + (uint(vc.z & 7) << 6u);
+        uint mat = unpack_mat_id(Bricks[b_idx].vox[lv]);
+        if (mat > 0u && mat < 256u && (Aspects[mat].phys_flags & 1u) != 0u) {
+            AspectDef ad = Aspects[mat];
+            float tool_cost_mul = (held_mat == 91u || held_mat == 92u) ? 0.35 : 1.0;
+            uint  tool_dmg_mul  = (held_mat == 91u || held_mat == 92u) ? 3u : 1u;
+            float e_cost = ad.dig_energy_cost * (0.045 * bs + 0.008) * tool_cost_mul;
+            float f_cost = ad.dig_fatigue_cost * (0.035 * bs + 0.006) * tool_cost_mul;
+            ea.energy   -= e_cost;
+            ea.fatigue   = min(1.0, ea.fatigue + f_cost);
+            did_dig      = true;
+            ea.held_item = (ea.held_item & 0x00FFFFFFu) | (200u << 24u); /* Digging vibration noise! */
+
+            /* Pyrite (69) strike emits SPARK -> Methane (24) BLAST_3x3! */
+            if (mat == 69u) {
+                ivec3 offs[6] = ivec3[6](ivec3(1,0,0), ivec3(-1,0,0), ivec3(0,1,0), ivec3(0,-1,0), ivec3(0,0,1), ivec3(0,0,-1));
+                for (int oi = 0; oi < 6; ++oi) {
+                    ivec3 nb = vc + offs[oi];
+                    if (get_mat_at(nb) == 24u) {
+                        uint nb_b = cavern_lookup_brick(nb >> 3);
+                        if (nb_b != 0xFFFFFFFFu) {
+                            uint nb_lv = uint(nb.x & 7) + (uint(nb.y & 7) << 3u) + (uint(nb.z & 7) << 6u);
+                            set_voxel_mat(nb_b, nb_lv, 35u);
+                            atomicOr(DiscoveredMask[35u >> 5u], 1u << (35u & 31u));
+                            ea.health -= 0.18 * shield_mul;
+                        }
+                    }
+                }
+            }
+
+            uint dmg    = max(1u, uint(28.0 / max(ad.hardness, 1.0))) * tool_dmg_mul;
+            uint cur_hp = unpack_hp(Bricks[b_idx].vox[lv]);
+            if (cur_hp <= dmg) {
+                set_voxel_air(b_idx, lv);
+                atomicOr(DiscoveredMask[mat >> 5u], 1u << (mat & 31u));
+                ea.built_cooked += 1u;
+                if (mat == 91u || mat == 92u || mat == 96u || mat == 98u) {
+                    ea.held_item = (ea.held_item & 0xFFFF0000u) | (255u << 8u) | (mat & 0xFFu);
+                }
+                if (mat == 82u) {
+                    /* PressAquifer breach floods neighbor air with water(21) and chills agent! */
+                    ea.warmth = max(0.0, ea.warmth - 0.35);
+                    ivec3 nb = vc + ivec3(0, 0, -1);
+                    uint nb_b = cavern_lookup_brick(nb >> 3);
+                    if (nb_b != 0xFFFFFFFFu) {
+                        uint nb_lv = uint(nb.x & 7) + (uint(nb.y & 7) << 3u) + (uint(nb.z & 7) << 6u);
+                        if (unpack_mat_id(Bricks[nb_b].vox[nb_lv]) == 0u) {
+                            set_voxel_mat(nb_b, nb_lv, 21u);
+                            atomicOr(DiscoveredMask[21u >> 5u], 1u << (21u & 31u));
+                        }
+                    }
+                }
+                if (ad.edible_kcal > 0.0) {
+                    ea.energy         = min(1.45, ea.energy + ad.edible_kcal);
+                    ea.food_eaten    += 1u;
+                    ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.08);
+                    reward           += 1.15;
+                } else {
+                    ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.04);
+                    reward           += 0.22;
+                }
+                if (ad.toxicity > 0.0) ea.health = max(0.0, ea.health - ad.toxicity * 0.25 * shield_mul);
+
+                if (check_roof_overload(vc)) {
+                    ea.health -= 0.28 * shield_mul;
+                    reward    -= 1.60;
+                    atomicOr(DiscoveredMask[49u >> 5u], 1u << (49u & 31u));
+                }
+            } else {
+                set_voxel_hp(b_idx, lv, cur_hp - dmg);
+            }
+        }
+    }
+
+    /* Vibration-hunting CavernStalker (75) ambush when noisy and no SulfurWard (94) nearby */
+    if ((pc.phys_step & 3u) == 0u && ((ea.held_item >> 24u) & 0xFFu) > 120u) {
+        bool has_stalker = false, has_ward = false;
+        ivec3 offs[6] = ivec3[6](ivec3(1,0,0), ivec3(-1,0,0), ivec3(0,1,0), ivec3(0,-1,0), ivec3(0,0,1), ivec3(0,0,-1));
+        for (int oi = 0; oi < 6; ++oi) {
+            uint nm = get_mat_at(avc + offs[oi]);
+            if (nm == 75u) { has_stalker = true; atomicOr(DiscoveredMask[75u >> 5u], 1u << (75u & 31u)); }
+            if (nm == 94u) has_ward = true;
+        }
+        if (has_stalker && !has_ward) {
+            ea.health -= 0.14 * shield_mul;
+            reward    -= 0.85;
+        }
+    }
+
+    /* Local Emergent Reaction Step (data-driven ReactionRule[0..reaction_count-1]) */
+    if ((pc.phys_step & 7u) == (aid & 7u) && b_idx != 0xFFFFFFFFu) {
+        uint rh  = hash32(pc.phys_step * 747796405u + aid * 101u);
+        uint rlx = rh & 7u, rly = (rh >> 3u) & 7u, rlz = (rh >> 6u) & 7u;
+        uint rlv = rlx + (rly << 3u) + (rlz << 6u);
+        uint rmat = unpack_mat_id(Bricks[b_idx].vox[rlv]);
+        if (rmat > 0u) {
+            for (uint ri = 0u; ri < pc.reaction_count; ++ri) {
+                ReactionRule rr = Reactions[ri];
+                uint ma = rr.mats & 0xFFFFu;
+                uint mb = rr.mats >> 16u;
+                if (rmat != ma) continue;
+                bool cond = (mb == 0xFF01u && (near_hearth || pc.night_phase < 0.25)) ||
+                            (mb == 0xFF03u && near_hearth) ||
+                            (mb == 0xFF02u && pc.night_phase > 0.70);
+                if (!cond && mb < 256u) {
+                    ivec3 nb_vc = ivec3(Bricks[b_idx].bx * 8 + int(rlx), Bricks[b_idx].by * 8 + int(rly), Bricks[b_idx].bz * 8 + int(rlz)) + ivec3(1, 0, 0);
+                    cond = (get_mat_at(nb_vc) == mb);
+                }
+                if (cond) {
+                    uint nmat_out = rr.res_fl & 0xFFFFu;
+                    uint rfl      = rr.res_fl >> 16u;
+                    set_voxel_mat(b_idx, rlv, nmat_out);
+                    atomicOr(DiscoveredMask[nmat_out >> 5u], 1u << (nmat_out & 31u));
+                    if ((rfl & 1u) != 0u && length(npos - vec3(Bricks[b_idx].bx*8+int(rlx), Bricks[b_idx].by*8+int(rly), Bricks[b_idx].bz*8+int(rlz))) < 2.5) {
+                        ea.health -= 0.20; /* BLAST_3x3 shockwave */
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Resource Foraging + Cooking */
+    float best_fdist = 99.0;
+    vec3  best_fpos  = vec3(0.0);
+    for (uint r = 0u; r < 64u; ++r) {
+        if (ERes[r].flags != 1u && ERes[r].flags != 2u) continue;
+        if (ERes[r].biomass <= 0.08) continue;
+        vec3  rp = vec3(ERes[r].x, ERes[r].y, ERes[r].z);
+        float d  = length(npos - rp);
+        if (d < best_fdist) { best_fdist = d; best_fpos = rp; }
+        if (d < ERes[r].radius + 0.75 && ea.energy < 1.35) {
+            float bite = min(ERes[r].biomass, 0.35);
+            ERes[r].biomass  -= bite;
+            ea.energy         = min(1.45, ea.energy + bite * 0.95);
+            ea.food_eaten    += 1u;
+            ea.epistemic_rank = min(1.0, ea.epistemic_rank + 0.06);
+            reward           += 1.25;
+            break;
+        }
+    }
+
+    /* Social Aid, Mating, Memorials */
+    bool want_transfer = (Motor[aid].axis[5] >= 0.55) && (ea.energy > 0.58);
+    bool did_transfer  = false;
+    for (uint o = 0u; o < 16u; ++o) {
+        if (o == aid) continue;
+        EcoAgentMeta eo = EAgents[o];
+        float d = length(npos - Body[o].pos_yaw.xyz);
+        float bij = Soc.bond[aid * 16u + o];
+        if (bij > 0.0) Soc.bond[aid * 16u + o] = max(0.0, bij - 0.00025 * bs);
+        if (eo.alive == 0u) {
+            if (eo.memorial_timer > 0u && d < 3.0) {
+                ea.deliberate_ticks += 3u;
+                ea.epistemic_rank    = min(1.0, ea.epistemic_rank + 0.015);
+                reward              += 0.45 * clamp(eo.epistemic_rank, 0.2, 1.0);
+                if ((pc.phys_step & 15u) == 0u) atomicAdd(Soc.memorial_takes[aid], 1u);
+            }
+            continue;
+        }
+        float kin_ij = Soc.kin_r[aid * 16u + o];
+        bool real_need = (eo.energy <= 0.48) || (eo.warmth <= 0.45) || (eo.health <= 0.50);
+        if (want_transfer && !did_transfer && d < 2.2 && real_need) {
+            ea.energy         -= 0.12;
+            EAgents[o].energy  = min(1.35, EAgents[o].energy + 0.102);
+            ea.food_shared    += 1u;
+            did_transfer       = true;
+            Soc.bond[aid * 16u + o] = min(1.0, Soc.bond[aid * 16u + o] + 0.14);
+            Soc.bond[o * 16u + aid] = min(1.0, Soc.bond[o * 16u + aid] + 0.18);
+            reward        += 0.35 + 1.45 * (0.65 * eo.epistemic_rank + 0.45 * kin_ij + 0.35 * bij);
+            atomicAdd(Soc.help_given_cnt[aid], 1u);
+            if (eo.epistemic_rank >= 0.65) atomicAdd(Soc.discoverer_helps[aid], 1u);
+            if (kin_ij >= 0.5) atomicAdd(Soc.kin_helps[aid], 1u);
+            else               atomicAdd(Soc.stranger_helps[aid], 1u);
+        }
+        if (ea.bio_sex == 0u && eo.bio_sex == 1u && d < 1.85 &&
+            ea.energy >= 0.68 && eo.energy >= 0.68 &&
+            ea.fertility >= 0.35 && eo.fertility >= 0.35 &&
+            ea.mate_cooldown == 0u && eo.mate_cooldown == 0u)
+        {
+            uint mslot = atomicAdd(EMates.mate_count, 1u);
+            if (mslot < 16u) {
+                EMates.mates[mslot].mom_slot      = aid;
+                EMates.mates[mslot].dad_slot      = o;
+                EMates.mates[mslot].step_occurred = pc.phys_step;
+                EMates.mates[mslot].fertility_q16 = uint(clamp(ea.fertility * eo.fertility, 0.0, 1.0) * 65535.0);
+                ea.energy               -= 0.12;
+                EAgents[o].energy       -= 0.10;
+                uint mcd                 = uint(384.0 / clamp(bs, 0.015, 1.0));
+                ea.mate_cooldown         = mcd;
+                EAgents[o].mate_cooldown = mcd;
+                ea.mates_count          += 1u;
+                EAgents[o].mates_count  += 1u;
+                Soc.bond[aid * 16u + o]  = min(1.0, Soc.bond[aid * 16u + o] + 0.25);
+                Soc.bond[o * 16u + aid]  = min(1.0, Soc.bond[o * 16u + aid] + 0.25);
+                reward                  += 1.65;
+            }
+        }
+    }
+
+    bool active_delib = did_dig || did_transfer ||
+                        (pc.night_phase > 0.45 && in_cover && abs(u_thr) < 0.30) ||
+                        (best_fdist < 3.0 && abs(u_thr) < 0.35 && wall_pen == 0.0);
+    if (ea.mode_state == 0u && active_delib) ea.deliberate_ticks += 1u;
+
+    if (ea.energy <= 0.0 || ea.health <= 0.0) {
+        ea.energy         = 0.0;
+        ea.alive          = 0u;
+        ea.memorial_timer = 48u;
+        reward            = -2.0;
+        atomicAdd(EMates.deaths_epoch, 1u);
+    }
+
+    /* Acoustic boost: crystals & echo domes extend local Codebook hearing radius */
+    float hear_radius = 4.5 + 8.0 * local_res;
+    Body[aid].pos_yaw  = vec4(npos, yaw);
+    Body[aid].att_meta = vec4(pitch, 0.0, ea.energy, float(ea.alive));
+    Body[aid].emit0    = (best_fdist < 50.0) ? vec4(best_fpos, 1.0) : vec4(0.0);
+    Body[aid].emit1    = vec4(0.0, 0.0, 0.0, hear_radius);
+
+    float td_err = clamp(reward * 0.65, -1.8, 1.8);
+    Ctrl[aid].context_phase = 3u;
+    Ctrl[aid].slot_flags    = 0u;
+    Ctrl[aid].step_seed     = hash32(pc.world_seed ^ (pc.phys_step * 2654435761u + aid * 97u));
+    Ctrl[aid].pad0          = packHalf2x16(vec2(td_err * sign(u_yaw + 1e-4), td_err * sign(u_pitch + 1e-4)));
+    Ctrl[aid].pad1          = packHalf2x16(vec2(td_err * sign(u_thr + 1e-4), reward));
+
+    EAgents[aid] = ea;
+}

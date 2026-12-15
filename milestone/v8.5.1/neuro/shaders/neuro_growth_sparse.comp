@@ -1,0 +1,611 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+struct NeuroStats {
+    uint active_count, total_born, total_pruned, nan_count;
+    uint err_accum_q16, err_samples, synapse_count, ballot_skipped;
+    uint eye_count, surprise_accum_q16, surprise_samples, eyes_born;
+};
+
+layout(std430, set = 0, binding = 0) writeonly buffer BufHotA         { uint  HotA[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufHotB         { uint  HotB[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufCache        { uvec4 StepCache[]; };
+layout(std430, set = 0, binding = 3) coherent  buffer BufPool         { NeuroMetaCluster Pool[]; };
+layout(std430, set = 0, binding = 5) coherent  buffer BufStats        { NeuroStats Stats[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer BufActiveBricks { uint ActiveBricks[]; };
+layout(std430, set = 0, binding = 7) coherent  buffer BufIndirect     { uint ind_x, ind_y, ind_z, ind_pad; };
+layout(std430, set = 0, binding = 8) coherent  buffer BufRawStats {
+    float ema_mean[8];
+    float ema_var[8];
+    float coverage[8];
+    uint  born_per_ch[8];
+    uint  mitosis_splits;
+    uint  probe_samples;
+    uint rpad0;
+    uint rpad1;
+} RawSt;
+layout(std430, set = 0, binding = 9) coherent  buffer BufDna      { uvec2 Dna[]; };
+layout(std430, set = 0, binding = 13) writeonly buffer BufActiveVoxels { uint ActiveVoxels[]; };
+layout(std430, set = 0, binding = 14) coherent  buffer BufActiveCounts { uint ActiveCounts[]; };
+
+#include "prism_io_bus.glsl"
+
+shared uint s_brickAlive;
+
+layout(push_constant) uniform Push {
+    float lr, growth_thresh, prune_thresh;
+    uint  phys_step, subtick, max_clusters, dream_mode, pad1;
+} pc;
+
+const uint MAX_EYES   = 128u;
+const uint MIN_EYES   = 24u;
+const uint MIN_ACTIVE = 320u;
+
+uint flatIdx(ivec3 p) { return uint(p.x) + (uint(p.y) << 5u) + (uint(p.z) << 10u); }
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+void main() {
+    uint bx  = gl_WorkGroupID.x + 1u; // Covers X = 4..19
+    uint by  = gl_WorkGroupID.y;
+    uint bz  = gl_WorkGroupID.z & 7u;
+    uint aid = gl_WorkGroupID.z >> 3u;
+
+    ivec3 gp   = ivec3((bx << 2u) + gl_LocalInvocationID.x,
+                       (by << 2u) + gl_LocalInvocationID.y,
+                       (bz << 2u) + gl_LocalInvocationID.z);
+    uint  base = aid * 32768u;
+    uint  idx  = base + flatIdx(gp);
+    uint  lid  = gl_LocalInvocationIndex;
+    if (lid == 0u) s_brickAlive = 0u;
+    barrier();
+
+    NeuroMetaCluster c = Pool[idx];
+    uint role = c.flags_role & 3u;
+    uint h = hash32(c.seed_hash ^ (pc.phys_step * 747796405u + idx * 2891336453u));
+    bool changed = false;
+    bool syncOnly = ((pc.pad1 & 1u) != 0u);
+    if (syncOnly && (pc.pad1 & 2u) != 0u && role != 0u) {
+        c.act = 0.0;
+        c.trace = 0.0;
+        c.pred_err = 0.0;
+        if (role == 1u) {
+            if (bitfieldExtract(c.w_local_packed, 24, 2) != 0u) c.crc32c = 0u;
+            if (bitfieldExtract(c.w_local_packed, 26, 2) >= 2u) c.morph_z = 0.0;
+        }
+        changed = true;
+    }
+    uint phase = Ctrl[aid].context_phase & 3u;
+    bool gest  = ((pc.pad1 >> 16u) & 1u) != 0u;
+    bool isXY  = ((pc.pad1 >> 8u) & 1u) != 0u;
+    bool cogPhase = (phase >= 2u || gest);
+    bool subHybrid   = ((pc.pad1 >> 17u) & 1u) != 0u;
+    bool isSubShadow = (role == 0u) && ((c.flags_role & 128u) != 0u);
+    uint maxSelfEyes = subHybrid ? 64u : 192u;
+    if (!syncOnly && aid >= 2u && (Ctrl[aid].slot_flags & 4u) == 0u && (!gest || phase >= 2u || role == 0u || (role == 1u && bitfieldExtract(c.w_local_packed, 26, 2) == 3u))) {
+    if (role == 0u && !isSubShadow) {
+        if (gp.x >= 6 && gp.x <= 11 && gp.y >= 4 && gp.y <= 27 && gp.z >= 4 && gp.z <= 27 && pc.lr > 0.0) {
+            bool bornEye = false;
+            if (phase == 0u && gp.x <= 8 && Stats[aid].eye_count < MAX_EYES && Stats[aid].active_count < pc.max_clusters) {
+                const ivec3 eOff[5] = ivec3[5](
+                    ivec3(-1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1)
+                );
+                float bestEyeScore = 0.0;
+                uint  parentGene = 0u;
+                for (int k = 0; k < 5; ++k) {
+                    ivec3 np = gp + eOff[k];
+                    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(32)))) continue;
+                    NeuroMetaCluster nb = Pool[base + flatIdx(np)];
+                    if ((nb.flags_role & 3u) != 2u) continue;
+                    float fwdBonus = (k == 0) ? 1.20 : 1.0;
+                    float sc = (1.35 * nb.morph_z + 0.85 * nb.morph_y) * fwdBonus;
+                    if (sc > bestEyeScore) { bestEyeScore = sc; parentGene = nb.w_local_packed; }
+                }
+                if (bestEyeScore > 0.14 && (h & 7u) == 0u) {
+                    uint prevE = atomicAdd(Stats[aid].eye_count, 1u);
+                    if (prevE < MAX_EYES) {
+                        uint prevA = atomicAdd(Stats[aid].active_count, 1u);
+                        if (prevA < pc.max_clusters) {
+                            atomicAdd(Stats[aid].total_born, 1u);
+                            atomicAdd(Stats[aid].eyes_born, 1u);
+                            int pAz = bitfieldExtract(int(parentGene), 0, 8);
+                            int pEl = bitfieldExtract(int(parentGene), 8, 8);
+                            int dAz = int((h >> 8u)  % 33u) - 16;
+                            int dEl = int((h >> 14u) % 29u) - 14;
+                            int nAz = clamp(pAz + dAz, -127, 127);
+                            int nEl = clamp(pEl + dEl, -127, 127);
+
+                            uint wl = uint(nAz & 0xFF) | (uint(nEl & 0xFF) << 8u);
+                            uint baseQ = (gp.x == 6) ? 10u : ((gp.x == 7) ? 31u : 52u);
+                            uint tuneQ = uint(clamp(int(baseQ) + int((h >> 12u) % 13u) - 6, 0, 63));
+                            wl = bitfieldInsert(wl, tuneQ, 18, 6);
+                            c.flags_role     = 2u;
+                            c.w_local_packed = wl;
+                            c.w_lat_lo       = 0x00000018u;
+                            c.w_lat_hi       = 0u;
+                            c.axon_dst0      = 0xFFFFFFFFu;
+                            c.axon_dst1      = 0xFFFFFFFFu;
+                            c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                            c.energy = 0.88;
+                            c.morph_x = 0.0; c.morph_y = 0.12; c.morph_z = 0.12;
+                            c.active_mask = 0u;
+                            c.seed_hash = h | 1u;
+                            bornEye = true;
+                            changed = true;
+                        } else {
+                            atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+                            atomicAdd(Stats[aid].eye_count, 0xFFFFFFFFu);
+                        }
+                    } else {
+                        atomicAdd(Stats[aid].eye_count, 0xFFFFFFFFu);
+                    }
+                }
+            }
+            if (!bornEye && cogPhase && gp.x <= 6 && gp.y >= 8 && gp.y <= 23 && gp.z >= 8 && gp.z <= 23 &&
+                Stats[aid].eye_count < maxSelfEyes && Stats[aid].active_count < pc.max_clusters) {
+                float bestNov = 0.0;
+                int bestC = -1;
+                float xyBoost = isXY ? 1.50 : 1.0;
+                for (int ch = 0; ch < 8; ++ch) {
+                    if (RawSt.born_per_ch[ch] >= 256u) continue;
+                    float ev = RawSt.ema_var[ch];
+                    if (ev < 0.0004) continue;
+                    float unseenBoost = (ev > 0.002 && RawSt.coverage[ch] < 0.5) ? 40.0 : 1.0;
+                    float nov = (ev * xyBoost * unseenBoost) / (1.0 + 0.6 * RawSt.coverage[ch]);
+                    if (nov > bestNov) { bestNov = nov; bestC = ch; }
+                }
+                if (bestC >= 0 && bestNov > 0.0008 && (h & 31u) == 0u) {
+                    uint prevB = atomicAdd(RawSt.born_per_ch[bestC], 1u);
+                    if (prevB < 256u) {
+                    uint prevE = atomicAdd(Stats[aid].eye_count, 1u);
+                    if (prevE < maxSelfEyes) {
+                        uint prevA = atomicAdd(Stats[aid].active_count, 1u);
+                        if (prevA < pc.max_clusters) {
+                            atomicAdd(Stats[aid].total_born, 1u);
+                            int nAz = int((h >> 8u) % 61u) - 30;
+                            int nEl = int((h >> 14u) % 61u) - 30;
+                            uint wl = uint(nAz & 0xFF) | (uint(nEl & 0xFF) << 8u);
+                            wl = bitfieldInsert(wl, 1u, 17, 1);
+                            wl = bitfieldInsert(wl, 3u, 26, 2);
+                            float kv[8];
+                            float norm2 = 0.0;
+                            for (int ch = 0; ch < 8; ++ch) {
+                                float v = 0.0;
+                                if (ch == bestC) {
+                                    v = ((h & 1u) != 0u) ? 1.0 : -1.0;
+                                } else if (RawSt.ema_var[ch] >= 0.0004) {
+                                    uint rh2 = hash32(h ^ uint(ch * 131 + 19));
+                                    v = (float(int(rh2 & 255u)) / 127.5 - 1.0) * 0.25;
+                                }
+                                kv[ch] = v;
+                                norm2 += v * v;
+                            }
+                            float invN = inversesqrt(max(norm2, 1e-6));
+                            uint wlo = 0u, whi = 0u;
+                            for (int ch = 0; ch < 8; ++ch) {
+                                kv[ch] *= invN;
+                                int kq = clamp(int(round(kv[ch] * 127.0)), -127, 127);
+                                if (ch < 4) wlo |= uint(kq & 0xFF) << uint(ch * 8);
+                                else        whi |= uint(kq & 0xFF) << uint((ch - 4) * 8);
+                                if (aid == 2u) RawSt.coverage[ch] += kv[ch] * kv[ch];
+                            }
+                            c.flags_role     = 2u;
+                            c.w_local_packed = wl;
+                            c.w_lat_lo       = wlo;
+                            c.w_lat_hi       = whi;
+                            c.active_mask    = (1u << 16u) | (uint(bestC & 7) << 17u) | ((((h >> 5u) % 100u) < 35u) ? 1u : 0u);
+                            c.energy         = 1.0;
+                            c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                            c.morph_x = 0.0; c.morph_y = 0.0; c.morph_z = 0.0;
+                            c.axon_dst0 = 0xFFFFFFFFu; c.axon_dst1 = 0xFFFFFFFFu;
+                            c.seed_hash = h | 1u;
+                            c.crc32c    = 0u;
+                            bornEye = true;
+                            changed = true;
+                        } else {
+                            atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+                            atomicAdd(Stats[aid].eye_count, 0xFFFFFFFFu);
+                            atomicAdd(RawSt.born_per_ch[bestC], 0xFFFFFFFFu);
+                        }
+                    } else {
+                        atomicAdd(Stats[aid].eye_count, 0xFFFFFFFFu);
+                        atomicAdd(RawSt.born_per_ch[bestC], 0xFFFFFFFFu);
+                    }
+                    } else {
+                        atomicAdd(RawSt.born_per_ch[bestC], 0xFFFFFFFFu);
+                    }
+                }
+            }
+
+            uint relayCap = (phase >= 2u && pc.max_clusters > 64u) ? (pc.max_clusters - 64u) : pc.max_clusters;
+            if (!bornEye && gp.x >= 7 && gp.x <= 11 && Stats[aid].active_count < relayCap) {
+                float upAct = 0.0, dnErr = 0.0;
+                bool hasUp = false;
+                const ivec3 uOff[5] = ivec3[5](
+                    ivec3(-1, 0, 0), ivec3(-1, -1, 0), ivec3(-1, 1, 0), ivec3(-1, 0, -1), ivec3(-1, 0, 1)
+                );
+                for (int k = 0; k < 5; ++k) {
+                    ivec3 np = gp + uOff[k];
+                    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(32)))) continue;
+                    NeuroMetaCluster nb = Pool[base + flatIdx(np)];
+                    uint nr = nb.flags_role & 3u;
+                    if (nr != 0u) {
+                        hasUp = true;
+                        upAct = max(upAct, abs(nb.act) + nb.morph_y + ((nr == 2u) ? 0.35 : 0.0));
+                    }
+                }
+                for (int dy = -1; dy <= 1; ++dy) {
+                    ivec3 np = gp + ivec3(1, dy, 0);
+                    if (any(lessThan(np, ivec3(0))) || any(greaterThanEqual(np, ivec3(32)))) continue;
+                    dnErr = max(dnErr, abs(Pool[base + flatIdx(np)].pred_err));
+                }
+                float pressure = 0.55 * upAct + 0.85 * dnErr;
+                float gThr = (phase >= 2u) ? 0.005
+                           : ((phase > 0u) ? ((gp.x >= 10) ? min(pc.growth_thresh, 0.22) : min(pc.growth_thresh, 0.35)) : pc.growth_thresh);
+                bool spawnRoll = (phase >= 2u) ? true : ((h & 3u) == 0u);
+                if ((hasUp || (phase >= 2u && gp.x >= 8 && gp.y >= 6 && gp.y <= 25 && gp.z >= 6 && gp.z <= 25)) &&
+                    ((phase >= 2u && gp.x >= 8) || pressure > gThr) && spawnRoll) {
+                    uint prevA = atomicAdd(Stats[aid].active_count, 1u);
+                    if (prevA < relayCap) {
+                        atomicAdd(Stats[aid].total_born, 1u);
+                        c.flags_role = 1u;
+                        c.energy = 0.85;
+                        c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                        c.morph_x = 0.0; c.morph_y = 0.15; c.morph_z = 0.0;
+                        if (phase >= 2u) {
+                            Dna[idx] = uvec2(packSnorm4x8(vec4(0.85, 0.0, 0.0, 0.0)),
+                                             packSnorm4x8(vec4(0.0, 0.0, 0.65, -1.0)));
+                        }
+                        c.w_lat_lo = ((h & 1u) != 0u) ? 0x10F010F0u : 0xF010F010u;
+                        c.w_lat_hi = ((h & 2u) != 0u) ? 0xF01010F0u : 0x10F0F010u;
+                        uint wl = ((h & 1u) != 0u) ? 0x00006969u : 0x00009696u;
+                        uint memMode = 0u;
+                        uint memPct = (phase == 2u) ? 50u : 40u;
+                        if (gp.x >= 9 && gp.x <= 11 && ((h >> 20u) % 100u) < memPct) {
+                            memMode = 1u + ((h >> 27u) % 3u);
+                        }
+                        wl = bitfieldInsert(wl, memMode, 24, 2);
+                        uint colOwner = (phase >= 2u) ? 3u : phase;
+                        c.w_local_packed = bitfieldInsert(wl, colOwner, 26, 2);
+                        c.crc32c = 0u;
+                        c.active_mask = 0xFFu;
+                        c.axon_dst0 = 0xFFFFFFFFu;
+                        c.axon_dst1 = 0xFFFFFFFFu;
+                        if (phase >= 2u) {
+                            for (int t = 0; t < 16; ++t) {
+                                uint rh = hash32(h ^ uint(t * 97 + 13));
+                                int ax = 6 + int(rh % 2u);
+                                int ay = 8 + int((rh >> 8u) % 16u);
+                                int az = 8 + int((rh >> 16u) % 16u);
+                                uint acand = flatIdx(ivec3(ax, ay, az));
+                                NeuroMetaCluster an = Pool[base + acand];
+                                uint ar = an.flags_role & 3u;
+                                bool aSubEye = (ar == 0u) && ((an.flags_role & 128u) != 0u) && (((an.flags_role >> 2u) & 3u) == 2u);
+                                uint ao = aSubEye ? 0u : ((ar == 2u)
+                                        ? (((an.active_mask & (1u << 16u)) != 0u) ? bitfieldExtract(an.w_local_packed, 26, 2) : 0u)
+                                        : bitfieldExtract(an.w_local_packed, 26, 2));
+                                if ((ar == 2u || aSubEye) && (ao == 0u || ao == 3u)) {
+                                    if (c.axon_dst0 == 0xFFFFFFFFu) c.axon_dst0 = acand;
+                                    else if (acand != c.axon_dst0 && c.axon_dst1 == 0xFFFFFFFFu) { c.axon_dst1 = acand; break; }
+                                }
+                            }
+                        } else if (phase > 0u) {
+                            int ax = 6 + int((h >> 6u) % 4u);
+                            int ay = 10 + int((h >> 10u) % 12u);
+                            int az = 10 + int((h >> 14u) % 12u);
+                            uint acand = flatIdx(ivec3(ax, ay, az));
+                            if ((Pool[base + acand].flags_role & 3u) != 0u) c.axon_dst0 = acand;
+                        }
+                        c.seed_hash = h | 1u;
+                        changed = true;
+                    } else {
+                        atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+                    }
+                }
+            }
+        }
+    } else if (role == 2u) {
+        uint age = c.flags_role >> 16u;
+        uint isAnchor = bitfieldExtract(c.w_local_packed, 17, 1);
+        bool wantPrune = (phase == 0u && isAnchor == 0u && pc.prune_thresh > 0.0 && age > 128u &&
+                          c.energy < pc.prune_thresh && Stats[aid].eye_count > MIN_EYES && Stats[aid].active_count > MIN_ACTIVE);
+        if (wantPrune) {
+            uint prevE = atomicAdd(Stats[aid].eye_count, 0xFFFFFFFFu);
+            if (int(prevE) > int(MIN_EYES)) {
+                uint prevA = atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+                if (int(prevA) > int(MIN_ACTIVE)) {
+                    atomicAdd(Stats[aid].total_pruned, 1u);
+                    c.flags_role = 0u; c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                    c.energy = 0.0; c.w_local_packed = 0u; c.w_lat_lo = 0u; c.w_lat_hi = 0u;
+                    c.morph_x = 0.0; c.morph_y = 0.0; c.morph_z = 0.0;
+                    changed = true;
+                } else {
+                    atomicAdd(Stats[aid].active_count, 1u);
+                    atomicAdd(Stats[aid].eye_count, 1u);
+                }
+            } else {
+                atomicAdd(Stats[aid].eye_count, 1u);
+            }
+        }
+    } else if (role == 1u) {
+        uint age = c.flags_role >> 16u;
+        uint owner = bitfieldExtract(c.w_local_packed, 26, 2);
+        bool activeOwner = (phase == 0u && owner == 0u) || (phase == 1u && owner == 1u) || (phase >= 2u && owner == 3u && (c.flags_role & 128u) == 0u);
+        bool wantPrune = (activeOwner && pc.prune_thresh > 0.0 && Stats[aid].active_count > MIN_ACTIVE &&
+                          ((phase >= 2u) ? (age > 256u && Stats[aid].active_count >= pc.max_clusters && c.energy < 0.05)
+                                         : (age > 96u && (c.energy < pc.prune_thresh || c.active_mask == 0u || c.morph_y < 0.006))));
+        if (wantPrune) {
+            uint prev = atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+            if (int(prev) > int(MIN_ACTIVE)) {
+                atomicAdd(Stats[aid].total_pruned, 1u);
+                c.flags_role = 0u; c.act = 0.0; c.trace = 0.0; c.pred_err = 0.0;
+                c.energy = 0.0; c.active_mask = 0u; c.axon_dst0 = 0xFFFFFFFFu; c.axon_dst1 = 0xFFFFFFFFu;
+                c.morph_x = 0.0; c.morph_y = 0.0; c.morph_z = 0.0;
+                changed = true;
+            } else {
+                atomicAdd(Stats[aid].active_count, 1u);
+            }
+        }
+        if (phase >= 2u && owner == 3u && (c.flags_role & 128u) == 0u && (c.flags_role & 3u) == 1u) {
+            bool need0 = (c.axon_dst0 >= 32768u || ((Pool[base + c.axon_dst0].flags_role & 3u) == 0u && (Pool[base + c.axon_dst0].flags_role & 128u) == 0u));
+            bool need1 = (c.axon_dst1 >= 32768u || ((Pool[base + c.axon_dst1].flags_role & 3u) == 0u && (Pool[base + c.axon_dst1].flags_role & 128u) == 0u));
+            if (need0 || need1) {
+                for (int t = 0; t < 12; ++t) {
+                    uint rh = hash32(h ^ uint(t * 137 + 29));
+                    int ax = 6 + int(rh % 2u);
+                    int ay = 8 + int((rh >> 8u) % 16u);
+                    int az = 8 + int((rh >> 16u) % 16u);
+                    uint acand = flatIdx(ivec3(ax, ay, az));
+                    NeuroMetaCluster an = Pool[base + acand];
+                    uint ar = an.flags_role & 3u;
+                    bool aSubEye = (ar == 0u) && ((an.flags_role & 128u) != 0u) && (((an.flags_role >> 2u) & 3u) == 2u);
+                    uint ao = aSubEye ? 0u : ((ar == 2u)
+                            ? (((an.active_mask & (1u << 16u)) != 0u) ? bitfieldExtract(an.w_local_packed, 26, 2) : 0u)
+                            : bitfieldExtract(an.w_local_packed, 26, 2));
+                    if ((ar == 2u || aSubEye) && (ao == 0u || ao == 3u)) {
+                        if (need0 && acand != c.axon_dst1) { c.axon_dst0 = acand; need0 = false; changed = true; }
+                        else if (need1 && acand != c.axon_dst0) { c.axon_dst1 = acand; need1 = false; changed = true; }
+                        if (!need0 && !need1) break;
+                    }
+                }
+            }
+            uint resQ = bitfieldExtract(c.active_mask, 24, 8);
+            uint cool = bitfieldExtract(c.active_mask, 18, 6);
+            uint depth = bitfieldExtract(c.active_mask, 16, 2);
+            if (float(resQ) > 56.0 && cool == 0u && depth < 3u && gp.x < 11 &&
+                Stats[aid].active_count + 34u <= pc.max_clusters && pc.lr > 0.0) {
+                uint spawned = 0u;
+                for (int dy = -1; dy <= 1 && spawned < 2u; ++dy) {
+                    for (int dz = -1; dz <= 1 && spawned < 2u; ++dz) {
+                        ivec3 dp = gp + ivec3(1, dy, dz);
+                        if (any(lessThan(dp, ivec3(7, 4, 4))) || any(greaterThanEqual(dp, ivec3(12, 28, 28)))) continue;
+                        uint dlocal = flatIdx(dp);
+                        if ((Pool[base + dlocal].flags_role & 3u) == 0u) {
+                            uint prevA = atomicAdd(Stats[aid].active_count, 1u);
+                            if (prevA < pc.max_clusters) {
+                                atomicAdd(Stats[aid].total_born, 1u);
+                                NeuroMetaCluster child = c;
+                                uint pOp = bitfieldExtract(c.flags_role, 4, 3);
+                                uint dOp = (spawned == 1u && ((h >> 8u) % 100u) < 45u) ? (1u + ((h >> 15u) % 5u)) : pOp;
+                                child.flags_role = (dOp << 4u) | 1u;
+                                child.energy = 0.90;
+                                child.act = 0.0; child.trace = 0.0; child.pred_err = 0.0;
+                                child.w_local_packed = bitfieldInsert(child.w_local_packed, 0u, 24, 2);
+                                child.w_local_packed = bitfieldInsert(child.w_local_packed, 3u, 26, 2);
+                                child.crc32c = flatIdx(gp);
+                                uint cmask = (child.active_mask & 0xFFFFu) | ((depth + 1u) << 16u) | (32u << 18u);
+                                child.active_mask = cmask;
+                                int delta = (spawned == 0u) ? 16 : -16;
+                                int s0 = clamp(bitfieldExtract(int(child.w_lat_lo), 0, 8) + delta, -120, 120);
+                                child.w_lat_lo = bitfieldInsert(child.w_lat_lo, uint(s0 & 0xFF), 0, 8);
+                                child.seed_hash   = hash32(h ^ (dlocal + spawned * 97u)) | 1u;
+                                // F4 Neural Developmental Program (NDP): local morphogen differentiation + 80/20 Dale E/I!
+                                float u_morph = clamp(c.morph_y * 3.0, 0.0, 1.0);
+                                float v_morph = float(resQ) / 255.0;
+                                uint  raw_sh  = hash32(h ^ (dlocal + spawned * 97u)) | 1u;
+                                bool make_inh = (spawned == 1u) && ((raw_sh & 3u) == 0u);
+                                if (make_inh) raw_sh = raw_sh - (raw_sh % 5u);
+                                else if ((raw_sh % 5u) == 0u) raw_sh += 1u;
+                                child.seed_hash   = raw_sh;
+                                child.active_mask = cmask | (1u << 15u); // PRISM_NDP_BORN_BIT!
+
+                                uvec2 cdna = Dna[idx];
+                                vec4 g0123 = unpackSnorm4x8(cdna.x);
+                                vec4 g45tl = unpackSnorm4x8(cdna.y);
+                                float gv[6] = float[6](g0123.x, g0123.y, g0123.z, g0123.w, g45tl.x, g45tl.y);
+                                float ntau   = g45tl.z;
+                                float nlatch = g45tl.w;
+                                if (make_inh) {
+                                    gv[2] += 0.42 * v_morph;
+                                    gv[3] += 0.28 * v_morph;
+                                    ntau   = clamp(ntau - 0.22, -1.0, 1.0);
+                                } else if (spawned == 0u) {
+                                    gv[1] += 0.30 * u_morph;
+                                    gv[4] += 0.25 * u_morph;
+                                    ntau   = clamp(ntau + 0.18, -1.0, 1.0);
+                                } else {
+                                    uint j1 = (h >> 8u) % 6u;
+                                    gv[j1] += ((h & 256u) != 0u ? 0.38 : -0.38) * (0.5 + 0.5 * v_morph);
+                                    nlatch  = clamp(nlatch + (((h & 2048u) != 0u) ? 0.30 : -0.30), -1.0, 1.0);
+                                }
+                                float n2 = 0.0;
+                                for (int q = 0; q < 6; ++q) n2 += gv[q] * gv[q];
+                                float nrm = sqrt(max(n2, 1e-6));
+                                float scl = (nrm > 1.25) ? (1.25 / nrm) : ((nrm < 0.60) ? (0.60 / nrm) : 1.0);
+                                cdna.x = packSnorm4x8(vec4(gv[0], gv[1], gv[2], gv[3]) * scl);
+                                cdna.y = packSnorm4x8(vec4(gv[4] * scl, gv[5] * scl, ntau, nlatch));
+                                Dna[base + dlocal] = cdna;
+                                Pool[base + dlocal] = child;
+                                spawned++;
+                            } else {
+                                atomicAdd(Stats[aid].active_count, 0xFFFFFFFFu);
+                            }
+                        }
+                    }
+                }
+                if (spawned > 0u) {
+                    c.active_mask = bitfieldInsert(c.active_mask, 48u, 18, 6);
+                    changed = true;
+                    if (aid == 2u) atomicAdd(RawSt.mitosis_splits, 1u);
+                }
+            }
+        }
+    } else if (role == 3u && phase == 1u) {
+        uint res0 = c.crc32c & 0xFFFFu;
+        uint res1 = c.crc32c >> 16u;
+        for (int r = 0; r < 2; ++r) {
+            uint rd = (r == 0) ? res0 : res1;
+            if (rd == 0u || rd >= 32768u || (Pool[base + rd].flags_role & 3u) != 1u ||
+                bitfieldExtract(Pool[base + rd].w_local_packed, 26, 2) != 1u) {
+                for (int t = 0; t < 6; ++t) {
+                    uint rh = hash32(h ^ uint(r * 131 + t * 37));
+                    int sx = 10 + int(rh & 1u);
+                    int sy = 4 + int((rh >> 8u) % 24u);
+                    int sz = 4 + int((rh >> 16u) % 24u);
+                    uint cand = flatIdx(ivec3(sx, sy, sz));
+                    NeuroMetaCluster cn = Pool[base + cand];
+                    if ((cn.flags_role & 3u) == 1u && bitfieldExtract(cn.w_local_packed, 26, 2) == 1u) {
+                        rd = cand;
+                        int initSh = ((rh & 2u) != 0u) ? 18 : -18;
+                        c.active_mask = bitfieldInsert(c.active_mask, uint(initSh & 0xFF), 16 + r * 8, 8);
+                        uint rtq = (initSh >= 0) ? 1u : 2u;
+                        c.w_local_packed = bitfieldInsert(c.w_local_packed, rtq, 16 + r * 2, 2);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (r == 0) res0 = rd; else res1 = rd;
+        }
+        c.crc32c = (res0 & 0xFFFFu) | ((res1 & 0xFFFFu) << 16u);
+    } else if (role == 3u && phase >= 2u) {
+        uint c2 = bitfieldExtract(c.w_local_packed, 20, 10);
+        bool valid = false;
+        if (c2 > 0u && c2 <= 800u) {
+            uint cc = c2 - 1u;
+            uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+            if ((Pool[base + ridx].flags_role & 3u) == 1u && bitfieldExtract(Pool[base + ridx].w_local_packed, 26, 2) == phase) valid = true;
+        }
+        if (!valid) {
+            for (int t = 0; t < 8; ++t) {
+                uint rh = hash32(h ^ uint(t * 73 + 19));
+                uint rx = 10u + (rh & 1u);
+                uint ry = 6u + ((rh >> 8u) % 20u);
+                uint rz = 6u + ((rh >> 16u) % 20u);
+                uint cand = rx + (ry << 5u) + (rz << 10u);
+                NeuroMetaCluster cn = Pool[base + cand];
+                if ((cn.flags_role & 3u) == 1u && bitfieldExtract(cn.w_local_packed, 26, 2) == phase) {
+                    uint code = (rx - 10u) * 400u + (ry - 6u) * 20u + (rz - 6u) + 1u;
+                    c.w_local_packed = bitfieldInsert(c.w_local_packed, code, 20, 10);
+                    uint rtq = ((rh & 2u) != 0u) ? 1u : 2u;
+                    c.w_local_packed = bitfieldInsert(c.w_local_packed, rtq, 30, 2);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        uint m2Idx = base + flatIdx(ivec3(13, gp.y, gp.z));
+        NeuroMetaCluster m2 = Pool[m2Idx];
+        bool m2Changed = false;
+        uint words[6] = uint[6](m2.w_local_packed, m2.w_lat_lo, m2.w_lat_hi, m2.axon_dst0, m2.axon_dst1, m2.seed_hash);
+        for (int j = 0; j < 12; ++j) {
+            int w = j >> 1;
+            int s2 = j & 1;
+            uint slot12 = (words[w] >> uint(s2 * 12)) & 0xFFFu;
+            uint ac = slot12 & 1023u;
+            bool ok = false;
+            if (ac > 0u && ac <= 800u) {
+                uint cc = ac - 1u;
+                uint ridx = (10u + (cc / 400u)) + ((6u + ((cc % 400u) / 20u)) << 5u) + ((6u + (cc % 20u)) << 10u);
+                if ((Pool[base + ridx].flags_role & 3u) == 1u && bitfieldExtract(Pool[base + ridx].w_local_packed, 26, 2) == phase) ok = true;
+            }
+            if (!ok) {
+                for (int t = 0; t < 8; ++t) {
+                    uint rh = hash32(h ^ uint(j * 179 + t * 43 + 7));
+                    uint rx = 10u + (rh & 1u);
+                    uint ry = 6u + ((rh >> 8u) % 20u);
+                    uint rz = 6u + ((rh >> 16u) % 20u);
+                    uint cand = rx + (ry << 5u) + (rz << 10u);
+                    NeuroMetaCluster cn = Pool[base + cand];
+                    if ((cn.flags_role & 3u) == 1u && bitfieldExtract(cn.w_local_packed, 26, 2) == phase) {
+                        uint code = (rx - 10u) * 400u + (ry - 6u) * 20u + (rz - 6u) + 1u;
+                        uint rtq = (((j + int(gp.y) + int(gp.z)) & 1) == 0) ? 1u : 2u;
+                        words[w] = bitfieldInsert(words[w], code | (rtq << 10u), s2 * 12, 12);
+                        int initSh = (rtq == 1u) ? 18 : -18;
+                        int jj = j & 7;
+                        if (jj < 4) m2.crc32c = bitfieldInsert(m2.crc32c, uint(initSh & 0xFF), jj * 8, 8);
+                        else        m2.active_mask = bitfieldInsert(m2.active_mask, uint(initSh & 0xFF), (jj - 4) * 8, 8);
+                        m2Changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (m2Changed) {
+            m2.flags_role = 0u;
+            m2.w_local_packed = words[0];
+            m2.w_lat_lo = words[1];
+            m2.w_lat_hi = words[2];
+            m2.axon_dst0 = words[3];
+            m2.axon_dst1 = words[4];
+            m2.seed_hash = words[5];
+            Pool[m2Idx] = m2;
+        }
+    }
+    }
+
+    if (changed) {
+        Pool[idx] = c;
+    }
+
+    uint axPack = (c.axon_dst0 < 32768u ? c.axon_dst0 : 0xFFFFu)
+                | ((c.axon_dst1 < 32768u ? c.axon_dst1 : 0xFFFFu) << 16u);
+    StepCache[idx] = ((c.flags_role & 3u) != 0u) ? uvec4(c.w_local_packed, c.flags_role, axPack, c.seed_hash) : uvec4(0u);
+    if (syncOnly) {
+        HotA[idx] = 0u;
+        HotB[idx] = 0u;
+    } else {
+        HotA[idx] = ((c.flags_role & 3u) != 0u) ? packHalf2x16(vec2(c.act, c.pred_err)) : 0u;
+    }
+
+    bool aliveNow = ((c.flags_role & 3u) != 0u);
+    if (!aliveNow && !isSubShadow) {
+        HotA[idx] = 0u;
+        HotB[idx] = 0u;
+    }
+    if (aliveNow) {
+        uint vslot = atomicAdd(ActiveCounts[aid], 1u);
+        if (vslot < 2048u) {
+            ActiveVoxels[aid * 2048u + vslot] = flatIdx(gp);
+        }
+    }
+    uvec4 wb = subgroupBallot(aliveNow);
+    uint waveAlive = subgroupBallotBitCount(wb);
+    if (subgroupElect() && waveAlive > 0u) {
+        atomicOr(s_brickAlive, 1u);
+        atomicAdd(Stats[aid].ballot_skipped, waveAlive);
+    }
+    barrier();
+
+    if (lid == 0u && s_brickAlive != 0u) {
+        uint slot = atomicAdd(ind_x, 1u);
+        if (slot < 8192u) {
+            ActiveBricks[slot] = bx | (by << 3u) | (bz << 6u) | (aid << 9u);
+        }
+    }
+}

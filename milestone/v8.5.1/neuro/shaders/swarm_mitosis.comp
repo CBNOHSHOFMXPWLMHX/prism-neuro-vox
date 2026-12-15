@@ -1,0 +1,192 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct NeuroMetaCluster {
+    float act, trace, pred_err, energy;
+    uint  w_local_packed, w_lat_lo, w_lat_hi, axon_dst0;
+    uint  axon_dst1;
+    float morph_x, morph_y, morph_z;
+    uint  flags_role, active_mask, seed_hash, crc32c;
+};
+
+layout(std430, set = 0, binding = 0) writeonly buffer BufHotA  { uint  HotA[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufCache { uvec4 StepCache[]; };
+layout(std430, set = 0, binding = 3) readonly  buffer BufSrc   { NeuroMetaCluster PoolSrc[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer BufDst   { NeuroMetaCluster PoolDst[]; };
+layout(std430, set = 0, binding = 8) readonly  buffer BufRawStats {
+    float ema_mean[8];
+    float ema_var[8];
+    float coverage[8];
+    uint  born_per_ch[8];
+    uint  mitosis_splits;
+    uint  probe_samples;
+    uint rpad0;
+    uint rpad1;
+} RawSt;
+layout(std430, set = 0, binding = 9) writeonly buffer BufDna      { uvec2 Dna[]; };
+layout(std430, set = 0, binding = 10) readonly buffer BufDnaSrc   { uvec2 DnaSrc[]; };
+
+#include "prism_io_bus.glsl"
+
+layout(push_constant) uniform MitosisPush {
+    uint src_idx[16];
+    uint mut_seed;
+    uint gen_id;
+    uint pad0, pad1;
+} pc;
+
+uint hash32(uint x) {
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+void main() {
+    uint dstAid = gl_WorkGroupID.z >> 3u;
+    uint srcAid = pc.src_idx[dstAid];
+    uint localIdx = gl_GlobalInvocationID.x + (gl_GlobalInvocationID.y << 5u) + ((gl_GlobalInvocationID.z & 31u) << 10u);
+
+    NeuroMetaCluster c = PoolSrc[srcAid * 32768u + localIdx];
+    uvec2 dna = DnaSrc[srcAid * 32768u + localIdx];
+
+    // Слоты 0..3 — чистая элита (без мутаций!), слоты 4..15 — мутирующие клоны!
+    uint phase = Ctrl[0].context_phase & 3u;
+    bool gest  = (pc.pad0 == 1u);
+    bool isXY  = ((pc.pad1 & 1u) != 0u);
+    float mutScale = isXY ? 1.55 : 0.65;
+    if (dstAid >= 4u && pc.gen_id > 0u) {
+        uint role = c.flags_role & 3u;
+        bool isSelfEye = (role == 2u) && ((c.active_mask & (1u << 16u)) != 0u);
+        uint owner = (role == 2u) ? (isSelfEye ? bitfieldExtract(c.w_local_packed, 26, 2) : 0u) : bitfieldExtract(c.w_local_packed, 26, 2);
+        bool isOwner4 = (owner == 3u) && ((c.flags_role & 128u) != 0u);
+        bool activeOwner = gest ? (owner == 3u && !isOwner4) : ((phase == 0u && owner == 0u) || (phase == 1u && owner == 1u) || (phase >= 2u && owner == 3u && !isOwner4));
+        if (activeOwner) {
+        uint h = hash32(c.seed_hash ^ pc.mut_seed ^ (dstAid * 0x9E3779B9u) ^ localIdx);
+
+        if (role == 2u) {
+            if (isSelfEye && (phase >= 2u || gest)) {
+                if ((h & 3u) == 0u) {
+                    int az = clamp(bitfieldExtract(int(c.w_local_packed), 0, 8) + int((h >> 4u) % 9u) - 4, -35, 35);
+                    int el = clamp(bitfieldExtract(int(c.w_local_packed), 8, 8) + int((h >> 10u) % 9u) - 4, -35, 35);
+                    c.w_local_packed = bitfieldInsert(c.w_local_packed, uint(az & 0xFF), 0, 8);
+                    c.w_local_packed = bitfieldInsert(c.w_local_packed, uint(el & 0xFF), 8, 8);
+                }
+                if (((h >> 16u) & 3u) == 0u) {
+                    float kv[8];
+                    float norm2 = 0.0;
+                    for (int ch = 0; ch < 8; ++ch) {
+                        uint wword = (ch < 4) ? c.w_lat_lo : c.w_lat_hi;
+                        float k = float(bitfieldExtract(int(wword), (ch & 3) * 8, 8)) / 127.0;
+                        if (RawSt.ema_var[ch] >= 0.0004) {
+                            uint rh2 = hash32(h ^ uint(ch * 73 + 11));
+                            k += (float(int(rh2 & 255u)) / 127.5 - 1.0) * 0.12;
+                        } else {
+                            k = 0.0;
+                        }
+                        kv[ch] = k;
+                        norm2 += k * k;
+                    }
+                    uint cBirth = bitfieldExtract(c.active_mask, 17, 3);
+                    float invN = inversesqrt(max(norm2, 1e-6));
+                    float n2 = 0.0;
+                    for (int ch = 0; ch < 8; ++ch) {
+                        kv[ch] *= invN;
+                        if (uint(ch) == cBirth && abs(kv[ch]) < 0.50) {
+                            kv[ch] = (kv[ch] >= 0.0) ? 0.50 : -0.50;
+                        }
+                        n2 += kv[ch] * kv[ch];
+                    }
+                    float invN2 = inversesqrt(max(n2, 1e-6));
+                    uint wlo = 0u, whi = 0u;
+                    for (int ch = 0; ch < 8; ++ch) {
+                        int kq = clamp(int(round(kv[ch] * invN2 * 127.0)), -127, 127);
+                        if (ch < 4) wlo |= uint(kq & 0xFF) << uint(ch * 8);
+                        else        whi |= uint(kq & 0xFF) << uint((ch - 4) * 8);
+                    }
+                    c.w_lat_lo = wlo;
+                    c.w_lat_hi = whi;
+                }
+            } else if (phase == 0u) {
+            // Мутация угла взгляда живого глаза +-6 шагов (~+-6.5°) с шансом 25%
+            uint isAnchor = bitfieldExtract(c.w_local_packed, 17, 1);
+            if (isAnchor == 0u && (h & 3u) == 0u) {
+                int az = clamp(bitfieldExtract(int(c.w_local_packed), 0, 8) + int((h >> 4u) % 13u) - 6, -127, 127);
+                int el = clamp(bitfieldExtract(int(c.w_local_packed), 8, 8) + int((h >> 10u) % 13u) - 6, -127, 127);
+                c.w_local_packed = bitfieldInsert(c.w_local_packed, uint(az & 0xFF), 0, 8);
+                c.w_local_packed = bitfieldInsert(c.w_local_packed, uint(el & 0xFF), 8, 8);
+            }
+            if (isAnchor == 0u && ((h >> 16u) & 3u) == 0u) {
+                uint tune = (bitfieldExtract(c.w_local_packed, 18, 6) + ((h >> 18u) % 7u) + 61u) & 63u;
+                c.w_local_packed = bitfieldInsert(c.w_local_packed, tune, 18, 6);
+            }
+            }
+        } else if (role == 1u) {
+            uint gx = localIdx & 31u;
+            if (gx >= 9u && gx <= 11u && ((h >> 18u) % 25u) == 0u) {
+                uint memMode = bitfieldExtract(c.w_local_packed, 24, 2);
+                memMode = (memMode + 1u + ((h >> 24u) & 1u)) & 3u;
+                c.w_local_packed = bitfieldInsert(c.w_local_packed, memMode, 24, 2);
+                c.crc32c = 0u;
+            }
+            // Лёгкий джиттер shadow-весов у 12% релеев + обновление seed_hash для новых хабов/DFA
+            if ((gest ? ((h & 31u) == 0u) : ((h & 7u) == 0u))) {
+                int slot = int((h >> 4u) & 3u);
+                int sh = bitfieldExtract(int(c.w_lat_lo), slot * 8, 8);
+                int jstep = gest ? 2 : (isXY ? 9 : 4);
+                sh = clamp(sh + (((h & 256u) != 0u) ? jstep : -jstep), -120, 120);
+                c.w_lat_lo = bitfieldInsert(c.w_lat_lo, uint(sh & 0xFF), slot * 8, 8);
+            }
+            if ((phase >= 2u || gest) && owner == 3u && ((h >> 22u) & 3u) == 0u) {
+                vec4 g0123 = unpackSnorm4x8(dna.x);
+                vec4 g45tl = unpackSnorm4x8(dna.y);
+                float gv[6] = float[6](g0123.x, g0123.y, g0123.z, g0123.w, g45tl.x, g45tl.y);
+                uint j1 = (h >> 24u) % 6u;
+                uint j2 = (j1 + 1u + ((h >> 27u) % 5u)) % 6u;
+                float gJump = 0.35 * mutScale;
+                if ((h & (1u << 28u)) != 0u) gv[j1] = -gv[j1];
+                gv[j1] += ((h & (1u << 29u)) != 0u) ? gJump : -gJump;
+                if ((h & (1u << 19u)) != 0u) gv[j2] = -gv[j2];
+                gv[j2] += ((h & (1u << 20u)) != 0u) ? gJump : -gJump;
+                float n2 = 0.0;
+                for (int q = 0; q < 6; ++q) n2 += gv[q] * gv[q];
+                float nrm = sqrt(max(n2, 1e-6));
+                float scl = (nrm > 1.25) ? (1.25 / nrm) : ((nrm < 0.75) ? (0.75 / nrm) : 1.0);
+                float tauDrift = isXY ? 0.0 : 0.02;
+                float ntau   = clamp(g45tl.z + tauDrift + (((h & (1u << 30u)) != 0u) ? (0.35 * mutScale) : (-0.35 * mutScale)), -1.0, 1.0);
+                float lJump  = isXY ? 0.50 : 0.30;
+                float nlatch = clamp(g45tl.w + (((h & (1u << 31u)) != 0u) ? lJump : -lJump), -1.0, 1.0);
+                dna = uvec2(packSnorm4x8(vec4(gv[0], gv[1], gv[2], gv[3]) * scl),
+                            packSnorm4x8(vec4(gv[4] * scl, gv[5] * scl, ntau, nlatch)));
+            }
+            if ((h & 63u) == 0u) c.seed_hash = h | 1u;
+        }
+        } else if (phase == 1u && role == 3u) {
+            uint h = hash32(c.seed_hash ^ pc.mut_seed ^ (dstAid * 0x9E3779B9u) ^ localIdx);
+            for (int r = 0; r < 2; ++r) {
+                if (((h >> uint(r * 4)) & 3u) == 0u) {
+                    int rsh = bitfieldExtract(int(c.active_mask), 16 + r * 8, 8);
+                    rsh = clamp(rsh + (((h & (128u << r)) != 0u) ? 10 : -10), -120, 120);
+                    c.active_mask = bitfieldInsert(c.active_mask, uint(rsh & 0xFF), 16 + r * 8, 8);
+                    uint rtq = (rsh > 12) ? 1u : ((rsh < -12) ? 2u : 0u);
+                    c.w_local_packed = bitfieldInsert(c.w_local_packed, rtq, 16 + r * 2, 2);
+                }
+            }
+        } else if (phase >= 2u && role == 3u) {
+            uint h = hash32(c.seed_hash ^ pc.mut_seed ^ (dstAid * 0x9E3779B9u) ^ localIdx);
+            if ((h & 3u) == 0u && bitfieldExtract(c.w_local_packed, 20, 10) > 0u) {
+                uint rtq = ((h & 4u) != 0u) ? 1u : 2u;
+                c.w_local_packed = bitfieldInsert(c.w_local_packed, rtq, 30, 2);
+            }
+        }
+    }
+
+    uint dstIdx = dstAid * 32768u + localIdx;
+    PoolDst[dstIdx] = c;
+    Dna[dstIdx]     = dna;
+    uint axPack = (c.axon_dst0 < 32768u ? c.axon_dst0 : 0xFFFFu)
+                | ((c.axon_dst1 < 32768u ? c.axon_dst1 : 0xFFFFu) << 16u);
+    StepCache[dstIdx] = ((c.flags_role & 3u) != 0u) ? uvec4(c.w_local_packed, c.flags_role, axPack, c.seed_hash) : uvec4(0u);
+    HotA[dstIdx]      = 0u;
+}

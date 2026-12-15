@@ -1,0 +1,155 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "prism_io_bus.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct PrismSubBlock {
+    vec4  centroid0;
+    vec4  centroid1;
+    vec4  var0;
+    vec4  var1;
+    uvec4 slice_offset0;
+    uvec4 slice_offset1;
+    uint  neuron_offset;
+    uint  neuron_count;
+    uint  edge_offset;
+    uint  edge_count;
+    uint  epoch_born;
+    uint  use_counter;
+    uint  out_mask;
+    uint  block_flags;
+};
+
+struct PrismCtrlIndirect {
+    vec4  thalamus_w;
+    uint  dream_cmd[3];
+    uint  active_mode;
+    uint  sleep_cmd[3];
+    uint  neuromod_s8x4;
+    uint  aux_cmd[3];
+    uint  feature_flags;
+};
+
+layout(std430, set = 0, binding = 0) buffer SubBlockBuf { PrismSubBlock     blocks[]; };
+layout(std430, set = 0, binding = 1) buffer CtrlBuf     { PrismCtrlIndirect ctrl;     };
+
+layout(push_constant) uniform Push {
+    uint  block_count;
+    uint  ep_step;
+    float temp_tau;
+    float ema_alpha;
+} pc;
+
+shared float s_logits[16];
+shared float s_sg_max[16]; // Safe down to MIN_SG = 4
+shared float s_sg_sum[16];
+shared vec4  s_live_m0;
+shared vec4  s_live_m1;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n   = min(pc.block_count, 4u);
+
+    if (n == 0u) {
+        if (tid == 0u) ctrl.thalamus_w = vec4(0.0);
+        return;
+    }
+
+    bool already_locked = ((ctrl.feature_flags & 0x80000000u) != 0u) && (pc.ep_step > 0u);
+    if (already_locked) {
+        return;
+    }
+
+    if (tid == 0u) {
+        if (pc.ep_step == 0u) {
+            ctrl.feature_flags &= ~0x80000000u;
+            ctrl.thalamus_w = vec4(1.0 / float(n));
+        }
+        // Anonymous physical field tap directly from Set 1 bus (zero domain labels!)
+        vec3 p = Body[0].pos_yaw.xyz;
+        ivec3 hc = ivec3(
+            clamp((p.x + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((p.y + 10.0) * (31.0 / 20.0), 0.0, 30.999),
+            clamp((p.z +  5.5) * (15.0 / 11.0), 0.0, 14.999)
+        );
+        uint widx = uint(hc.x) + (uint(hc.y) << 5u) + (uint(hc.z) << 10u);
+        vec2 wp   = unpackHalf2x16(WorldPack[widx]);
+        vec4 wa   = unpackUnorm4x8(WorldAttr[widx]);
+        s_live_m0 = vec4(clamp(wp.x * 0.10, -1.0, 1.0), wp.y, Body[0].emit0.w, Body[0].emit1.w);
+        s_live_m1 = wa;
+    }
+    barrier();
+
+    float logit = -1e9;
+    if (tid < n) {
+        vec4 dm0  = s_live_m0 - blocks[tid].centroid0;
+        vec4 dm1  = s_live_m1 - blocks[tid].centroid1;
+        vec4 inv0 = 1.0 / (blocks[tid].var0 * blocks[tid].var0 + vec4(0.02));
+        vec4 inv1 = 1.0 / (blocks[tid].var1 * blocks[tid].var1 + vec4(0.02));
+        // Full Mahalanobis sum (no 1/8 dilution -> sharp domain separation & reliable Pure-Lock!)
+        float dist = dot(dm0 * dm0, inv0) + dot(dm1 * dm1, inv1);
+        logit = -dist / max(pc.temp_tau, 0.01);
+        s_logits[tid] = logit;
+    }
+
+    float sg_m = subgroupMax(logit);
+    if (subgroupElect()) s_sg_max[gl_SubgroupID] = sg_m;
+    barrier();
+
+    float max_l = s_sg_max[0];
+    for (uint i = 1u; i < gl_NumSubgroups; i++) max_l = max(max_l, s_sg_max[i]);
+
+    float ex   = (tid < n) ? exp(clamp(s_logits[tid] - max_l, -40.0, 0.0)) : 0.0;
+    float sg_s = subgroupAdd(ex);
+    if (subgroupElect()) s_sg_sum[gl_SubgroupID] = sg_s;
+    barrier();
+
+    float sum_e = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum_e += s_sg_sum[i];
+
+    if (tid == 0u) {
+        float inv_s = 1.0 / max(sum_e, 1e-6);
+        vec4 cur_w = ctrl.thalamus_w;
+        vec4 new_w = vec4(0.0);
+
+        for (uint b = 0u; b < n; b++) {
+            float sm = exp(clamp(s_logits[b] - max_l, -40.0, 0.0)) * inv_s;
+            float w  = (pc.ep_step == 0u) ? sm : mix(sm, cur_w[b], pc.ema_alpha);
+            new_w[b] = (isnan(w) || isinf(w)) ? 0.0 : w;
+        }
+
+        if (pc.ep_step == 0u) {
+            uint best0 = 0u;
+            float bv0 = new_w[0];
+            for (uint b = 1u; b < n; b++) {
+                if (new_w[b] > bv0) { bv0 = new_w[b]; best0 = b; }
+            }
+            if (bv0 >= 0.98) {
+                new_w = vec4(0.0);
+                new_w[best0] = 1.0;
+            }
+        }
+
+        if (pc.ep_step >= 16u) {
+            uint best_b = 0u;
+            float best_v = new_w[0];
+            for (uint b = 1u; b < n; b++) {
+                if (new_w[b] > best_v) { best_v = new_w[b]; best_b = b; }
+            }
+            if (best_v >= 0.85) {
+                new_w = vec4(0.0);
+                new_w[best_b] = 1.0;
+                ctrl.feature_flags |= 0x80000000u;
+                atomicAdd(blocks[best_b].use_counter, 1u);
+            }
+        }
+
+        ctrl.thalamus_w   = new_w;
+        ctrl.dream_cmd[0] = 0u; ctrl.dream_cmd[1] = 1u; ctrl.dream_cmd[2] = 1u;
+        ctrl.sleep_cmd[0] = 0u; ctrl.sleep_cmd[1] = 1u; ctrl.sleep_cmd[2] = 1u;
+        ctrl.aux_cmd[0]   = 0u; ctrl.aux_cmd[1]   = 1u; ctrl.aux_cmd[2]   = 1u;
+    }
+}

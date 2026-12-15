@@ -1,31 +1,32 @@
 # 🧠 PRISM-NEURO-VOX
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24798838.svg)](https://doi.org/10.5281/zenodo.24798838)
 
+**Domain-Blind 3D Neuro-Voxel Organisms, Sexual Reproduction & Pure Physical Culture on Bare-Metal Vulkan Compute (`v8.5.1 PURE CULTURE`)**  
+*No Backpropagation · Zero Domain Hardcoding (`PURITY_HITS = 0`) · Subgroup-Agnostic (`SG_HITS = 0`) · Pure C11 + GLSL Compute*
 
-**Zero-Multiply, Self-Growing 3D Ternary Neural Tissue on Bare-Metal Vulkan Compute**  
-*No Backpropagation · No Supervised Labels (v2+) · No PyTorch/CUDA · Pure C11 + 4 GLSL Compute Shaders*
+> Evolving `PRS7` hybrid 3D brains (`1,699` frozen subcortical nodes + dense LDS neocortex) inside a **2015 AMD Radeon R7 M360 (384 cores, RADV ACO)** — from zero-shot multi-world benchmarks to **16-agent subterranean colonies** digging an infinite Fog-of-War cavern (`120` aspects, `20` reactions, **`0.51 MB` VRAM** for 129 bricks), crafting bronze and fused glass blind, raising `Gen 4` offspring via `XX × XY` meiosis, and building culture with **zero telepathy and zero neural shortcuts**.
 
-> Growing 14–18 KB living 3D brains from 10–18 bare I/O seeds directly inside GDDR3 on a **2015 AMD Radeon R7 M360 (384 cores, 3.3 GB Host RAM)** — solving 3-Bit Parity, recovering from 35% focal strokes, flying 6-DoF through moving 3D asteroids, and raytracing itself in **1080p at 46–100 FPS** with zero external libraries.
-
-![Live Split-Screen 1080p Showcase](logs/media/v33_cinema_s101_split_f085.png)
-*Left: GPU-raytraced 6-DoF drone dodging dynamic 3D asteroids with 7 live lidar beams (`v3.3`). Right: The exact 278-cluster 64B ternary cortex controlling it in real time (`21.52 ms/frame` / `46.5 FPS` @ 1920×1080 on R7 M360).*
+![PRISM v8.5.1 Cavern Colony 1080p Showcase](logs/media/cavern_final.png)
+*Left: 2D voxel slice of the procedural Fog-of-War cavern (`v1` ancient tunnels + `v2` Deep Strata veins, hearths, and resources). Right: 3D isometric cavern & live social bond network (`ALLY` / `KIN`) driven by domain-blind `PRS7` brains on R7 M360.*
 
 ---
 
 ## ⚡ Why This Exists
 
-Modern deep learning assumes static dense tensors, floating-point matrix multiplies, global backpropagation, and datacenter GPUs. **PRISM-NEURO-VOX** tests the opposite extreme:
+Modern AI scales static dense tensors with global backprop on datacenter GPUs, while most "artificial life" simulations cheat with hardcoded RPG rules (`if (is_elder) boost_learning()`). **PRISM-NEURO-VOX** pushes the opposite extreme:
 
-1. **64-Byte Cache-Line Neurons:** Every cluster in the `16×16×16` 3D voxel cortex (`4,096` slots = `256 KB` total VRAM) is strictly aligned to a single GPU cache line (`sizeof(NeuroMetaCluster) == 64`).
-2. **Zero-Multiply Ternary Forward Pass:** Local and long-range synapses are packed as 2-bit BitNet weights `{-1, 0, +1}` with int8 hysteresis shadow accumulators.
-3. **Centroid O(0) Void Skipping:** Inactive 4×4×4 bricks are skipped in hardware via `GL_KHR_shader_subgroup_ballot` (`Wave64`), leaving `92–99.6%` of the grid empty until neurogenesis grows tissue where surprise demands it.
-4. **100% Local Biological Learning (Zero Backprop):**
-   - **Blind Morphogenesis:** Starts with `0` hidden relays and `0` axons (`10` I/O seeds for Parity/2D, `18` I/O seeds for 3D).
-   - **Direct Feedback Alignment (DFA) + Stochastic Ternary Hebbian Plasticity.**
-   - **Homeostatic Intrinsic Plasticity:** Automatically differentiates relays into sparse high-threshold non-linear detectors (`Octant-1.85` / `deep` clusters).
-   - **Blind Variance Chemotaxis:** Long-range axons autonomously hunt high-variance sensory and relay sources across layers `X4..X9`.
-   - **Cerebellar Causal Advantage (v2.2+):** Decoupled per-axis SPSA eliminates state-value confounding and RL spin-traps without any teacher targets.
-5. **100% GPU-Resident Pipeline + Zero-Dep 1080p Raytracer:** Physics, lidar, learning, morphogenesis, and Full HD tiled LDS raytracing (`~8 KB` SRAM/Wave64) all run in GDDR3 — plus a 60-line zero-dependency C11 RGB24 PNG encoder and zero-disk `ffmpeg` rawvideo pipe.
+1. **Strict Neural Blindness (`PURITY_HITS = 0`):** Every file under `neuro/` is audited by grep to contain **zero** world concepts (`cavern`, `heist`, `food`, `goal`, `is_elder`, `collective`, etc.). Brains only perceive 8 anonymous sensory channels (`WorldPack` + `WorldAttr`) and output 6-DoF motor vectors.
+2. **Dual-Tier `PRS7` Hybrid Cortex (`Subcortex + Dense 1D LDS Neocortex`):**
+   - **Frozen `float32` CSR Subcortex:** Crystallized ancestral reflex blocks (`SubBlocks = 2`, `SubNodes = 1,699`) routed by a subgroup-agnostic Mahalanobis Thalamus with `0%` catastrophic forgetting.
+   - **Dense 1D LDS Neocortex (up to `2,048` active cells):** `SelfBornEyes` emergent channel receptors, zero-multiply ternary BitNet weights `{-1, 0, +1}`, continuous 6D Cognitive DNA (`Lin / Bind / Veto / Delta / Mem / Loop`), CfC liquid time-constants, 4-pole `fp16` Diagonal RTRL, and 2-bit ternary Highway Error Projections (`HEP`).
+   - **System-2 EFE + `4.0 KB` DreamerV3 Critic + Executive `F1–F4`:** Symlog 16-bin twohot critic with online `p5/p95` quantile norm, 1-step Sophisticated Inference, Wish Engine, Active Fovea Gaze (`F1`), interruptible Macro-Actions (`F2`), Dale's Law E/I + 4 neuromodulators (`F3`), and morphogen-guided `NDP` mitosis (`F4`).
+3. **Biological `XX × XY` Reproduction & Zero-Lobotomy Gestation (`PRS7`):**
+   - Only `XY` males distill `.pseed` gametes (50/50 `X`/`Y`-sperm meiosis); only `XX` females gestate (`--implant`, `--gestate`).
+   - Mothers save exact pre-pregnancy cognitive, critic, wish, and executive state (`--save-mother`, zero lobotomy), while newborns inherit both subcortical reflex blocks and neocortical cognitive DNA plus a `~73%` Codebook Iterated Learning Bottleneck (`--birth`).
+4. **Pure Physical & Social Culture (`v8.5.1` — Zero Telepathy):**
+   - Centralized collective-mind overlays were completely removed. Culture emerges strictly from **material stigmergy** (tunnels, hearths, frescoes, sanctuaries), local 16-symbol `Codebook` signaling (FSCL + MHNG), Tit-for-Tat reciprocal `bond`, exact Hamilton kinship `kin_r`, Leading-Eight (`L1–L8`) reputation, autonomous `SLEEP` + `Startle Wake`, and 48-tick Last Will `Memorials`.
+5. **Infinite Procedural Fog-of-War Cavern with Zero-Wipe Expansions:**
+   - Unexplored rock costs **`0` bytes of VRAM**. Sparse `8×8×8` bricks (`4,128 B` each, max `2,048` bricks = `~8.1 MB` VRAM pool) allocate lazily at the fog frontier and lock their immutable `gen_version` (`v1`, `v2`, ...). New `+60`-aspect world packs spawn strictly beyond unexplored walls without wiping ancient tunnels or settlements.
 
 ---
 
@@ -35,123 +36,116 @@ Modern deep learning assumes static dense tensors, floating-point matrix multipl
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                     AMD Radeon R7 M360 (GCN 1.2 / RADV ACO)                  │
 │                                                                              │
-│  [1] shaders/neuro_step_lds.comp   ──► 6x Zero-Multiply 3D DAG forward ticks │
-│       (4x4x4 Wave64 + LDS + Ballot)    + Subtick 6: 3-Axis Dopamine DFA      │
+│  [1] cartridges/eco3d/shaders/cavern_world.comp                              │
+│       Sparse 8x8x8 Bricks (v1/v2) + Fog-of-War ──► 8 Anonymous Bus Channels  │
 │                     │                                                        │
 │                     ▼                                                        │
-│  [2] shaders/agent_env.comp        ──► 6-DoF 3D Dynamic SDF Arena (20x20x11) │
-│       (1-thread GPU physics)           7-Ray 360° Lidar + 4 Moving Asteroids │
-│                                        + 3-Axis Cerebellar Causal Advantage  │
+│  [2] neuro/shaders/thalamus_route.comp + subcortex_csr.comp                  │
+│       Mahalanobis Router + LDS-Fused Frozen Subcortex (0% interference)      │
 │                     │                                                        │
 │                     ▼                                                        │
-│  [3] shaders/neuro_morpho.comp     ──► Blind Neurogenesis, Ternary Hebbian,  │
-│       (Local structural plasticity)    Intrinsic Plasticity, Chemotaxis,     │
-│                                        Metabolic Energy Pruning -> O(0) Void │
+│  [3] neuro/shaders/neocortex_{eyes,step,learn}_dense.comp + system2_efe.comp │
+│       SelfBornEyes -> Dense 1D LDS (5 subticks) -> 4KB DreamerV3 EFE Critic  │
+│       4-Pole fp16 RTRL · 2-bit HEP · F1-F4 Exec · O-Info/REPAIR/1D-BMR Sleep │
 │                     │                                                        │
 │                     ▼                                                        │
-│  [4] shaders/neuro_render_lds.comp ──► 1920x1080 Tiled LDS Raytracer (~8 KB) │
-│       (8x8 Wave64, 0 divergence)       Mode 0: Full 3D Brain (~10 ms/100 FPS)│
-│                                        Mode 1: Live Split-Screen (46.5 FPS)  │
+│  [4] cartridges/eco3d/shaders/cavern_phys.comp  (120 Aspects · 20 Reactions) │
+│       Expensive Digging · Roof Cave-Ins · Metallurgy · Fauna · Hydraulics    │
+│       Tit-for-Tat Bonds · Hamilton kin_r · XX x XY Mating · Last Will        │
+│                     │                                                        │
+│                     ▼                                                        │
+│  [5] engine/render_1080p.c + atlas/atlas_export.c                            │
+│       Zero-Dep 1080p PNG + ffmpeg MP4 Pipe · Mermaid Pedigree & Culture Maps │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 64-Byte `NeuroMetaCluster` Memory Layout (`include/neuro-vox.h`)
+### Core Binary Contracts (`std430` / C11 `_Static_assert` Verified)
 
-| Offset | Fields | Purpose |
-|---|---|---|
-| `0..15` | `act`, `trace`, `pred_err`, `energy` | Live activation, eligibility, local DFA error, metabolic budget |
-| `16..27` | `w_local_packed`, `w_lat_lo`, `w_lat_hi` | 8× 2-bit ternary weights `{-1,0,+1}` + 8× int8 shadow weights |
-| `28..35` | `axon_dst0`, `axon_dst1` | 2 dynamic long-range chemotaxis axons (`0xFFFFFFFF` = unattached) |
-| `36..47` | `morph_x`, `morph_y`, `morph_z` | EMA mean, EMA variance/info score, error magnitude |
-| `48..63` | `flags_role`, `active_mask`, `seed_hash`, `crc32c` | Role, homeostatic bias tag/shadow, age, bitmask, spatial PRNG, integrity |
+| Structure | Size | File | Purpose |
+|---|---|---|---|
+| **`NeuroMetaCluster`** | `64 B` | `include/prism_neuro.h` | 1 GPU cache line: activation, trace, local error, 8× ternary + int8 shadow weights, 2 long axons, EMA morph stats |
+| **`PrismFileHeader`** | `64 B` | `include/prism_subcortex.h` | `PRS7` chunked brain header (`SUBC`, `NVXS`, `CRIT`, `WISH`, `CDBC`, `DORM`, `EXEC`) + `O(1)` 6D DNA centroid mate check |
+| **`PrismExecState`** | `64 B` | `include/prism_executive.h` | Active Fovea Gaze (`F1`), Macro-Action TTL/target (`F2`), packed `DA/ACh/NE/5-HT` neuromodulators (`F3`), `NDP` births (`F4`) |
+| **`CavernVoxel` / `CavernBrick`** | `8 B` / `4,128 B` | `include/prism_cavern.h` | Packed material (`1..120`), dig HP, temp, gas/moisture, glow/resonance, roof stress, stigmergy mark; `8×8×8` brick + immutable `gen_version` |
+| **`AspectDef` / `ReactionRule`** | `32 B` / `16 B` | `include/prism_cavern.h` | Data-driven physics tables (hardness, dig energy/fatigue tax, thermal emit, calories, toxicity, acoustic resonance, cross-pack reactions) |
+| **`EcoAgentMeta` / `EcoWorldState`** | `112 B` / `38,592 B` | `include/prism_eco.h` | Live metabolism (`energy`, `health`, `fatigue`, `warmth`), packed `held_item`/noise, `lineage_hash`, `parent_xx/xy`, `EcoSocialMatrix` |
 
 ---
 
-## 🖥️ Reference Hardware & Thermal Envelope
+## 🖥️ Reference Hardware & Runtime Envelope
 
-All numbers below were measured on real bare-metal hardware (no simulation estimates, `0 NaN/Inf`, `100% PASS` topology verification across every run):
+All numbers below were measured on real bare-metal hardware (`PURITY_HITS = 0`, `SG_HITS = 0`, `NaN = 0` across every run):
 
 | Component | Specification / Measured Envelope |
 |---|---|
-| **Discrete GPU** | AMD Radeon R7 M360 (`RADV ICELAND` / Topaz XT, GCN 1.2, `tsPeriod = 37.04 ns`) |
-| **Host System** | AMD Beema APU, `3338 MB` total RAM, Arch/Linux, `RADV_PERFTEST=aco DRI_PRIME=1` |
-| **Toolchain** | `clang 23.1.4` (`-std=c11 -Wall -Wextra`, **0 errors, 0 warnings**), `glslc` (`vulkan1.2`) |
-| **Dependencies** | `-lvulkan -lm` only (optional `ffmpeg` CLI for direct MP4 streaming) |
-| **Thermals & Power** | dGPU `48–56°C`, CPU `46–55°C`, total package `24–39 W` |
-| **Compute Speed** | `~0.44–0.49 ms` per full 3D physics step (6 forward ticks + 3D SDF + DFA + morphogenesis) |
-| **1080p Render Speed** | **`9.62–10.41 ms`** full 3D brain (**~98–104 FPS**), **`21.52 ms`** live split-screen (**46.5 FPS**) |
+| **Discrete GPU** | AMD Radeon R7 M360 (`RADV ICELAND` / Topaz XT, GCN 1.2, `SG = 64`, `ballot = 1`, `tsPeriod = 37.04 ns`) |
+| **Host System** | Linux, `RADV_PERFTEST=aco DRI_PRIME=1`, optional `/dev/hetero_accel` (`CoreShield Head2/3`, `DPM_Lock 1021/1000 MHz`, `--no-ring0` fallback) |
+| **Toolchain** | `clang` (`-std=c11 -O3 -march=native -Wall -Wextra`), `glslc` (`--target-env=vulkan1.2`) |
+| **Dependencies** | `-lvulkan -lm` only (optional `ffmpeg` CLI for direct 1080p MP4 / GIF piping) |
+| **Subcortex Eval Speed** | **`0.544–0.705 ms/pstep`** (`~557–722 ms` per 1,024-step frozen 4-episode eval) |
+| **Gestation Swarm Speed** | **`1.985–2.488 ms/pstep`** (16 parallel hybrid organisms in `DENSE_1D_LDS` mode) |
+| **Cavern Colony Speed** | **`~413 steps/sec`** (`~74,376` live 16-agent physics + learning steps per 3-minute wall-clock epoch) |
+| **Cavern VRAM Footprint** | **`0.51 MB` VRAM** for `129 / 2,048` open `8×8×8` bricks (`~8.1 MB` hard cap at full 2,048-brick pool) |
 
 ---
 
-## 📊 Experimental Milestones (`v1.0 → v3.3`)
+## 📊 Experimental Milestones (`v8.3.0 → v8.5.1 PURE CULTURE`)
 
-### 1. Blind-Seed 3-Bit Parity & 35% Focal Stroke Regeneration (`v1.0.1` / `v1.1`)
+### 1. Zero-Wipe Subterranean Colony Progression (`eco3d` — 3-Min Epochs, 1 Day = 1 Min)
 
-Starting from **10 bare I/O clusters** (`6` inputs on `X=4`, `4` outputs on `X=9`, `0` relays, `0` axons), the tissue grows a non-linear 3D detector core solving all 8 octants of 3-Bit Parity (`100%` frozen eval, `lr=0`). Then **35% of the central cortex** around `(6.5, 7.5, 7.5)` is ablated back into Centroid O(0) void and left to regenerate.
+All three epochs ran sequentially on the **same persistent `eco_world.bin` + `.cav` cavern** with wall-clock `180s` epochs (`60s` day/night cycles, 3 full days per epoch) and instant early-exit on colony extinction.
 
-**Result: `6/6` blind seeds (`100%`) recovered to `8/8` accuracy in `0.53–1.12 s` of GPU time.**
-
-| Blind Seed | Stage 1 (Pre-Stroke) | 35% Focal Stroke | Healed `8/8` Time (GPU) | Final Active | Crater Refilled | Notable Effect |
-|---|---|---|---|---|---|---|
-| `505` | `7/8` (`MAE 0.566`) | `-71` → `4/8` | `+5120 st` (**`533.5 ms`**) | `299` (`0.544`) | `98.6%` (`70/71`) | **Therapeutic Stroke** (`7/8 → 8/8`) |
-| `303` | `8/8` (`0.471`, `585.7 ms`) | `-102` → `4/8` | `+5632 st` (**`587.9 ms`**) | `300` (`0.533`) | **`100.0%`** (`102/102`) | Symmetric regrowth time |
-| `1337` | `8/8` (`0.584`, `635.8 ms`) | `-102` → `4/8` | `+7168 st` (`745.8 ms`) | `300` (`0.551`) | `99.0%` (`101/102`) | Better MAE post-stroke |
-| `202` | `6/8` (`MAE 0.514`) | `-73` → `4/8` | `+7680 st` (`800.3 ms`) | `300` (`0.641`) | **`100.0%`** (`73/73`) | **Therapeutic Stroke** (`6/8 → 8/8`) |
-| `101` | `8/8` (`0.642`, `902.0 ms`) | `-102` → `4/8` | `+8192 st` (`852.0 ms`) | **`253`** (`0.481`) | `95.1%` (`97/102`) | Leaner & sharper post-stroke |
-| `404` | `8/8` (`0.534`, `639.4 ms`) | `-101` → **`1/8`** | `+10752 st` (`1115.2 ms`) | **`211`** (`0.551`) | `82.2%` (`83/101`) | Survived catastrophic `1/8` drop |
-
-| Healthy `8/8` (`300` clusters) | Focal 35% Crater (`198` clusters, `4/8`) | Healed `8/8` (`233` clusters, `86.3%` refill) |
-|---|---|---|
-| ![Healthy Brain](logs/media/v11_surgery_s101_1_healthy.png) | ![Crater Brain](logs/media/v11_surgery_s101_2_crater.png) | ![Healed Brain](logs/media/v11_surgery_s101_3_healed.png) |
-
-*(36-frame 360° 1080p orbit rendered in `365.39 ms` total GPU time / `98.5 FPS`: [`logs/media/brain_v11_orbit.mp4`](logs/media/brain_v11_orbit.mp4))*
-
----
-
-### 2. Embodied 2D SDF Slalom & Mid-Flight Neurosurgery (`v2.2` / `v2.3`)
-
-Transitioning from boolean logic to closed-loop embodied RL (`0` teacher labels). Adding **Cerebellar Causal Advantage** (`v2.2`) eliminated the naive TD spin-trap and unlocked aggressive high-speed pillar slalom (`1,024` frozen eval steps, `lr=0, eps=0`, `~3.7 s` GPU training):
-
-| Blind Seed (`v2.2`) | Untrained Baseline (`Goals / Cols / Rew`) | Trained Brain (`Goals / Cols / Rew`) | Active / `deep` | Peak Episode Audit |
+| Epoch / Build | Active Cohort | Bricks Opened (`VRAM`) | Aspects Discovered | Key Emergent Events (Zero Hints, `PURITY_HITS = 0`) |
 |---|---|---|---|---|
-| **`202`** 🥇 | `2 / 132 / -0.739` | **`20 / 13 / +0.937`** (`×10` goals, `÷10` cols!) | `265 / 102` | `ep2: 5G / 1C` (`SLALOM_NAV`), `ep3: 6G / 3C` |
-| **`303`** 🥈 | `3 / 141 / -0.613` | **`20 / 38 / +0.685`** | `252 / 103` | `5` goals in every single episode |
-| **`101`** | `3 / 162 / -0.808` | **`13 / 63 / +0.332`** | `222 / 81` | `ep1: 4G / 10C`, `ep3: 4G / 17C` |
-| **`404`** | `2 / 205 / -1.031` | **`8 / 44 / +0.187`** | `195 / 96` | `ep2: 0G / 2C` (`EXPLORER`) |
+| **Epoch 0** (`v8.3.0`, `gen_ver=1`) | `16/16 → 1/16` (`8 XX + 8 XY`) | `74 → 111` (`v1=111`, `0.44 MB`) | **`29 / 60`** | Excavated `396` voxels, triggered `FiredBrick`, `CoalHearth`, `SporeBloomFood`, `SaltPreserves`, `CrackedBasalt`, `ResinMasonry`, `SlimeTorch`, `CaveInRubble`; `8` live matings → **4 `PRS7` newborns (`Gen 2..4`)** |
+| **Epoch 1** (`v8.4.0`, `gen_ver=2`) | `1/16 → 0/16` (`agent_12` solo) | `111 → 113` (`v1=111, v2=2`, `0.44 MB`) | **`30 / 120`** | **Zero-wipe upgrade verified:** all `111` `v1` bricks preserved intact; solo survivor breached fog frontier into `v2`, crafted **`[100] FermentPaste`**, perished at `02:21/03:00` → instant `[CAVERN EXTINCTION ABORT]` |
+| **Epoch 2** (`v8.5.1 PURE CULTURE`) | `4/16 → 2/16` (4 orphans `Gen 2..4`, **0 telepathy**) | `113 → 129` (`v1=111, v2=18`, **`0.51 MB`**) | **`34 / 120`** | Descendants dug `92` voxels into `v2` Deep Strata, discovered **`[62] TinOre`** & **`[79] BurrowLarva`**, blindly crafted **`[91] BronzeShard`** & **`[99] FusedGlass`**, mated → birthed `Gen 3` `XY` son (`Viability = 100.0/100`), `[ECO LUCID REM] MeanAct=0.513 | Surprise=0.021` |
 
-**Mid-Flight 35% Focal Stroke (`v2.3`):** Ablating 35% of the central cortex induced textbook **motor hemineglect (`circling syndrome` / `SPIN_TRAP`, `0` goals in `5/5` runs)**. After `4,096` steps (`1.86 s` GPU) of live flight recovery, `seed 202` refilled `81.0%` of the crater and jumped **`4G → 0G (stroke) → 13G (healed)`**, while `seed 101` refilled `96.7%` and improved from `11G/91C (-0.068)` to **`12G/46C (+0.270)`**.
+### 2. Verified `v8.5.1` Descendant Reproduction & Zero-Shot Multi-World Audit
 
-| Healthy Cruise (`130` cl, `4G/14C`) | Post-Stroke Hemineglect (`88` cl, `0G/55C`) | Healed Slalom (`238` cl, `13G/53C`) |
+During Epoch 2 (`v8.5.1 PURE CULTURE`), `Slot #0` (`child_e2_s0x1_0.pnv`, `XY Male`, `Gen 2`, `Age = 74,376`) and `Slot #1` (`child_e2_s2x1_1.pnv`, `XX Female`, `Gen 2`) mated live inside the cavern and produced a `Gen 3` `XY` male via native `PRS7` meiosis + gestation:
+
+| Brain Artifact (`PRS7 SubBlocks=2`) | Role / Lineage | `Heist3D` Frozen Eval (`lr=0, eps=0`) | `Viability` | `CodebookEnt` / Chunks |
+|---|---|---|---|---|
+| `child_e2_s0x1_0.pnv` | Sire (`XY`, `Gen 2`, `Age 74,376`) | `Heists=4 | Keys=4 | Alarms=0 | WallCols=3 | R=+0.383` | **`100.0/100`** | `[SUBC, WISH, DORM, EXEC]` |
+| `child_e2_s1x0_0.pnv` | Newborn (`XY`, `Gen 3`, `Age 0`) | Gestation `Base(0H, 339C) → Trained(3H, 22C, R=+0.249)` | **`100.0/100`** | **`0.914`** · `NeoActive=380`, `SelfBornEyes=64`, `NonLinOps=310` |
+
+### 3. Visual Showcases & 1080p Cavern Renders
+
+| Day 1 — Initial Excavation (`eco3d`, 1080p) | Day 3 — Deep Strata Breach (`v2`, 1080p) | Final Colony State (`eco3d`, 1080p) |
 |---|---|---|
-| ![Healthy Arena](logs/media/v23_surgery_s202_1_healthy_arena.png) | ![Stroke Arena](logs/media/v23_surgery_s202_2_crater_arena.png) | ![Healed Arena](logs/media/v23_surgery_s202_3_healed_arena.png) |
-| ![Healthy 2D Brain](logs/media/v23_surgery_s202_1_healthy_brain.png) | ![Stroke 2D Brain](logs/media/v23_surgery_s202_2_crater_brain.png) | ![Healed 2D Brain](logs/media/v23_surgery_s202_3_healed_brain.png) |
+| ![Cavern Day 1](logs/media/cavern_day1.png) | ![Cavern Day 3](logs/media/cavern_day3.png) | ![Cavern Final](logs/media/cavern_final.png) |
+
+![Cavern Colony Timelapse Preview](logs/media/cavern_preview.gif)
+
+🎥 **Full 1080p Cavern Excavation & Social Network Timelapse (zero-disk `ffmpeg` rawvideo pipe):** [`logs/media/cavern_timelapse.mp4`](logs/media/cavern_timelapse.mp4)
 
 ---
 
-### 3. 6-DoF 3D Dynamic Flight, Moving Asteroids & 360° Wing-Flank Radar (`v3.2` / `v3.3`)
+### 4. Data-Driven Cavern World (`120` Aspects · `20` Emergent Reactions)
 
-Scaling to a full `20×20×11` 3D volume with **3 vertical spires, 2 aerial horizontal beams at `Z=0`, and 4 orbiting 3D asteroids**, controlled by `18` blind I/O seeds (`12` sensors on `X=4`: 5 front/vertical lidar + 3D goal bearing + optical flow + 3 wing-flank `±90°` radar channels; `6` motor clusters on `X=9`: Yaw, FPV Angle-Mode Pitch, Throttle).
-
-- **360° Wing-Flank Radar (`v3.3` vs `v3.2`):** Slashed moving-asteroid collisions (`DynAst`) by **3.1×** across the 4-seed suite (`59 → 19`).
-- **Flawless Zero-Hit 3D Flight (`seed 303`):** `Base(0G, 177C, Dyn=4)` → **`Trained(7G, 20C, Dyn=3, AvgReward=+0.203, Clr=1.52)`**, with **`ep0: 2 Goals / 0 Static Hits / 0 Asteroid Hits`**.
-- **3D Mid-Flight Surgery (`v3.2`, `seed 101`):** A 35% focal stroke triggered severe **3D vertical corkscrew spins (`0G / 159C`)**; in `2.97 s` of GPU flight, the brain refilled **`88.0%` (`81/92`)** of its core and restored static collision avoidance **1:1 (`187 → 35 → 159 → 36`)**.
-
-| Blind Seed (`v3.3`) | Untrained 3D Baseline (`G / Cols / DynAst`) | Trained 6-DoF 3D (`G / Cols / DynAst`) | `AvgReward` / `Clr` | Active / Axons | Highlight |
-|---|---|---|---|---|---|
-| **`303`** 🏆 | `0 / 177 / 4` | **`7 / 20 / 3`** (`÷8.9` cols!) | **`+0.203`** / **`1.52`** | `294 / 518` | **`ep0: 2G / 0C (0S, 0D)` Flawless!** (`3× 3D_SLALOM`) |
-| **`101`** *(suite)* | `0 / 192 / 5` | `2 / 28 / 6` (`÷6.9` cols) | `-0.202` / `1.49` | `274 / 473` | `3×` fewer asteroid hits vs `v3.2` |
-| **`404`** | `0 / 200 / 2` | `2 / 45 / 10` (`÷4.4` cols) | `-0.309` / `1.46` | `275 / 474` | `2× 3D_NAVIGATOR`, `2×` fewer `DynAst` |
-| **`202`** | `0 / 158 / 4` | `2 / 86 / 0` | `-0.733` / `1.05` | `288 / 501` | **`0` dynamic asteroid collisions** in 1,024 steps |
-
-| 3D Flight Before (Flat 2D Rails) | 3D Post-Stroke Vertical Corkscrews | 3D Healed Flight (`88%` Core Refill) |
+| Pack / Strata | Domains (`10` Aspects Each) | Notable Emergent Physics & Cross-Pack Reactions |
 |---|---|---|
-| ![3D Before](logs/media/v32_surgery3d_s101_0_before_flight3d.png) | ![3D Crater](logs/media/v32_surgery3d_s101_2_crater_flight3d.png) | ![3D Healed](logs/media/v32_surgery3d_s101_3_healed_flight3d.png) |
+| **Pack #1** (`ID 1–60`, `v1`) | Geology (`SoftClay`→`Obsidian`), Cave Biology (`GlowMoss`, `RootTuber`, `ToxicMold`), Fluids/Gases (`GroundWater`, `MethanePocket`, `CO2Fog`), Reaction Products, Structural Stress, Acoustic/Sanctuary Crystals | `Clay + Heat → FiredBrick` · `Coal + Spark → CoalHearth` · `Spore + Water → SporeBloomFood` · `Salt + Root → SaltPreserves` · `Methane + Spark → BLAST_3x3` · `Basalt + Water → CrackedBasalt` · Unsupported wide roofs trigger `CaveInRubble` |
+| **Pack #2** (`ID 61–120`, `v2 Deep Strata`) | Metallurgy & Geothermal (`CopperOre`, `TinOre`, `Sulfur`, `MagmaVein`, `Pyrite`), Living Fauna (`BurrowLarva`, `SilkWeaver`, `ChitinCrab`, `CavernStalker`), Hydraulics (`PressAquifer`, `AcidSeep`, `CrudeOil`), Proto-Tech, Piezo-Conduction, Material Relics | `Copper + Tin → BronzeShard` (**3× dig efficiency**) · `Quartz + Magma → FusedGlass` · `RootTuber + Water → FermentPaste` · `Sulfur + Hearth → SulfurWard` (repels noise-hunting `CavernStalker`) · `Pyrite + Methane → BLAST_3x3` · `PressAquifer` breaches flood tunnels |
 
-| Live 1080p Split-Screen (`f170`) | 12-Sensor 6-DoF 3D Cortex (`11.08 ms`) | Triple-Panel 3D Flight Map (`v3.3`) |
+### 5. Pluggable 3D Cartridges & Civilization Atlas (`atlas/`)
+
+| Cartridge | Domain | Primary Cognitive Test |
 |---|---|---|
-| ![Split f170](logs/media/v33_cinema_s101_split_f170.png) | ![3D Brain v33](logs/media/v33_cinema_s101_1_trained_brain.png) | ![3D Map v33](logs/media/v33_cinema_s101_1_trained_flight3d.png) |
+| **`eco3d`** | Infinite Fog-of-War Cavern | Survival, digging, 120-aspect reactions, social bonds, `XX × XY` colony lineage |
+| **`maze3d`** | 3D Slalom & Asteroid Storm | 6-DoF flight, dynamic obstacle avoidance, 1080p trajectory render |
+| **`chase3d`** | 3D Pursuit & Evasion | Prey capture under active hunter threat |
+| **`literacy3d`** | 3D Glyph Classification (`O/X/L/T`) | Shape-invariant visual recognition without portal hints |
+| **`discovery3d`** | Monochrome + Spectral Classification | `SelfBornEyes` emergent channel discovery (`WorldAttr`) |
+| **`loophole3d`** | Rule-Exploitation Arena | Hidden kill-switches, phantom walls, and stealth speed limits |
+| **`heist3d`** | Multi-Step Security Vault | Sequential key/breaker acquisition, ceiling vents, scanner dodging |
 
-🎥 **Full 1080p Live Split-Screen Video (`46.5 FPS` GPU raytrace, zero temp PNGs):** [`logs/media/prism_v33_live_split_s101_1080p.mp4`](logs/media/prism_v33_live_split_s101_1080p.mp4)
+Every `eco3d` epoch also auto-exports four inspectable files under `atlas/` (Mermaid `.mmd` files render natively on GitHub):
+- [`atlas/genetic_map/pedigree.mmd`](atlas/genetic_map/pedigree.mmd) — `XX`/`XY` ancestry graph with generation, lineage hashes, and epistemic rank.
+- [`atlas/cultural_map/culture_network.mmd`](atlas/cultural_map/culture_network.mmd) — Pure social graph (`ALLY` / `KIN` bonds, digging, cooking, mutual aid).
+- [`atlas/fusion_view/gene_x_culture.mmd`](atlas/fusion_view/gene_x_culture.mmd) — Bloodline × cross-clan alliance overlay.
+- [`atlas/world_map/cavern_report.txt`](atlas/world_map/cavern_report.txt) — 2D ASCII slice (`z = 0`), VRAM footprint, `v1`/`v2` brick breakdown, and discovered aspect inventory.
 
 ---
 
@@ -159,72 +153,98 @@ Scaling to a full `20×20×11` 3D volume with **3 vertical spires, 2 aerial hori
 
 ### Requirements
 - Vulkan 1.2 compatible GPU + driver (tested on Mesa `RADV` ACO)
-- `clang` (or `gcc`), `glslc` (from `shaderc`), `make`
-- Optional: `ffmpeg` (only if using `--video-mp4`)
+- `clang`, `glslc` (from `shaderc`), `make`, `libvulkan-dev`
+- Optional: `ffmpeg` (only if recording 1080p MP4 timelapses)
 
 ### Compile
 ```bash
-make clean && make all
+make clean && make
 ```
 
-### Run 6-DoF 3D Dynamic Flight + Live 1080p Split-Screen MP4 (`v3.3`)
+### Run the Procedural Cavern Colony (`v8.5.1 PURE CULTURE`)
 ```bash
-mkdir -p logs/media
+# Default: 3-minute epoch, 1-minute day/night cycle, Packs #1–#2 (120 aspects)
+bash scripts/run_cavern_genesis.sh
 
-# Flawless zero-hit showcase (seed 303) + 256-frame 1080p split-screen MP4
-RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 10240 --max 320 --seed 303 --quiet-csv --verify \
-  --render-prefix logs/media/v33_cinema_s303 \
-  --video-frames 256 --video-mp4 logs/media/prism_v33_live_split_s303_1080p.mp4
+# Fresh world reset with custom timing:
+CAVERN_RESET=1 EPOCH_SEC=180 DAY_SEC=60 CAVERN_GEN_VER=2 bash scripts/run_cavern_genesis.sh
 ```
 
-### Run 3D Mid-Flight 35% Focal Surgery
+### Run Standalone Benchmarks, `PRS7` Breeding & 1080p Renders
 ```bash
-RADV_PERFTEST=aco DRI_PRIME=1 taskset -c 2,3 \
-  ./build/prism-neuro-vox --steps 10240 --rec-steps 6144 --max 320 --seed 101 \
-  --lesion-pct 35 --lesion-mode focal --quiet-csv --verify \
-  --render-prefix logs/media/v33_surgery3d_s101
+# Zero-shot Heist3D eval + full VRAM/purity topology verification
+RADV_PERFTEST=aco DRI_PRIME=1 ./build/prism-cli --cartridge heist3d --steps 0 \
+  --world-stage 0 --seed 303 --eval-unseen --verify \
+  --load-brain gene_pool/v8_sovereign_g3.pnv
+
+# Render 1080p 3D Flight trajectory (maze3d)
+RADV_PERFTEST=aco DRI_PRIME=1 ./build/prism-cli --cartridge maze3d --steps 0 \
+  --world-stage 2 --seed 303 --eval-unseen \
+  --load-brain gene_pool/v8_sovereign_g3.pnv \
+  --render-prefix logs/media/maze3d
+
+# Full multi-lineage MAP-Elites + DRQ + Leading-Eight production sweep
+bash scripts/run_v8_production_sweep.sh
 ```
 
-### CLI Flags Reference
+### CLI Flags Reference (`apps/prism_cli.c`)
 | Flag | Default | Description |
 |---|---|---|
-| `--steps N` | `10240` | Stage 1 blind-seed development physics steps |
-| `--rec-steps N` | `0` | Stage 2 post-stroke regeneration steps (`>0` enables surgery) |
-| `--lesion-pct P` | `0` | Percentage of relay cortex ablated to Centroid O(0) (`e.g. 35`) |
-| `--lesion-mode M` | `focal` | `focal` (central 3D sphere crater) or `diffuse` (random ablation) |
-| `--max N` | `320` | Hard metabolic cluster cap (out of 4,096 grid slots) |
-| `--seed S` | `101` | Deterministic spatial PRNG seed |
-| `--render-prefix P` | `NULL` | Saves 1080p brain PNG, triple-panel 3D flight PNG, and split keyframes |
-| `--video-frames N` | `0` | Replays best frozen episode into live 1080p split-screen frames |
-| `--video-mp4 PATH` | `NULL` | Pipes raw RGBA frames directly into `ffmpeg` H.264 MP4 (zero disk temp) |
-| `--verify` | `off` | Full VRAM readback topology, axon, and `NaN/Inf` integrity audit |
-| `--quiet-csv` | `off` | Suppresses per-256-step CSV telemetry rows |
+| `--cartridge NAME` | `maze3d` | `eco3d`, `maze3d`, `chase3d`, `literacy3d`, `discovery3d`, `loophole3d`, `heist3d` |
+| `--steps N` | `30720` | Training steps (`0` = frozen 4-episode zero-shot evaluation) |
+| `--max N` | `1000` | Metabolic neocortex cluster cap |
+| `--load-brain PATH` / `--save-brain PATH` | `NULL` | Load or save `PRS7` chunked (or legacy `PNV1`) brain |
+| `--distill PATH` / `--distill-keep F` | `0.35` | Distill `XY` male `.pseed` meiosis gamete (`50/50` X/Y sperm) |
+| `--implant PATH` / `--gestate` | `off` | Implant male gamete into `XX` female host and run gestation swarm |
+| `--save-mother PATH` / `--birth PATH` | `NULL` | Save zero-lobotomy mother & extract newborn `PRS7` child |
+| `--eco-world PATH` / `--eco-init-roster TSV` | `NULL` | Persistent `eco_world.bin` (+ `.cav` bricks) and 16-agent colony roster |
+| `--eco-seat-list TSV` / `--eco-mating-out TSV` | `NULL` | Seat newborns into dead slots / export live `XX × XY` mating pairs |
+| `--epoch-sec S` / `--day-sec D` | `180` / `60` | Real-time wall-clock epoch duration and day/night cycle length |
+| `--cavern-gen-ver V` | `2` | World expansion version (`1` = 60 aspects, `2` = 120 aspects) for newly opened bricks |
+| `--social-norm N` | `5` | Leading-Eight indirect reciprocity norm (`0..7` → `L1..L8`, default `L6` Stern Judging) |
+| `--drq-archive BIN` / `--map-elites BIN` | `NULL` | Update `8–16` champion DRQ sparring roster and `4×4` Baldwin MAP-Elites grid |
+| `--render-prefix PREFIX` | `NULL` | Save 1080p PNG renders (flight trajectory / cavern keyframes) |
+| `--verify` / `--quiet-csv` / `--no-ring0` | `off` | Full topology & `NaN` audit / suppress CSV spam / disable `/dev/hetero_accel` |
 
 ---
 
 ## 📁 Repository Layout
 
 ```text
-├── include/neuro-vox.h          # 64B NeuroMetaCluster + 256B AgentState contracts
-├── shaders/
-│   ├── neuro_step_lds.comp      # Zero-multiply 3D ternary DAG + LDS + Wave64 ballot + DFA
-│   ├── neuro_morpho.comp        # Blind neurogenesis, intrinsic plasticity, chemotaxis, pruning
-│   ├── agent_env.comp           # 6-DoF 3D dynamic SDF world, 7-ray 360° lidar, 3-axis SPSA
-│   └── neuro_render_lds.comp    # Dual-mode 1080p tiled LDS raytracer (Brain & Live Split-Screen)
-├── src/main_deploy.c            # Bare-metal Vulkan host, zero-dep PNG writer, trajectory forensics
-├── logs/media/               # Verified 1080p PNG triptychs & MP4 videos
-└── Makefile                     # Zero-dependency C11 + SPIR-V build
+├── apps/
+│   └── prism_cli.c                # Unified CLI entrypoint for all 7 cartridges & PRS7 breeding
+├── atlas/
+│   ├── atlas_export.c             # Mermaid pedigree, pure culture network & ASCII cavern exporter
+│   ├── genetic_map/               # Auto-exported pedigree.mmd
+│   ├── cultural_map/              # Auto-exported culture_network.mmd
+│   ├── fusion_view/               # Auto-exported gene_x_culture.mmd
+│   └── world_map/                 # Auto-exported cavern_report.txt
+├── cartridges/
+│   ├── eco3d/                     # Infinite Fog-of-War cavern (p1 + p2 aspects, cavern_{world,phys}.comp)
+│   ├── maze3d/ chase3d/ literacy3d/ discovery3d/ loophole3d/ heist3d/
+├── engine/
+│   ├── vk_core.c                  # Vulkan 1.2 device, shared I/O bus & optional ring-0 DPM lock
+│   ├── swarm_trainer.c            # 16-agent swarm loop, Hall-of-Fame, Baldwin MAP-Elites & DRQ
+│   └── render_1080p.c             # Zero-dependency 1080p RGB24 PNG writer & 3D projector
+├── gene_pool/                     # Verified PRS7 lineage brains, gametes & MAP-Elites/DRQ archives
+├── include/                       # C11/std430 ABI contracts (PRS7, Cavern, Eco, Executive, Neuro)
+├── logs/                          # Verified run telemetry & 1080p PNG/MP4 media
+├── milestone/                     # Archived version snapshots
+├── neuro/                         # Domain-blind neural core (PURITY_HITS = 0) & Vulkan 1.2 shaders
+├── scripts/                       # Colony, dynasty, and production sweep runners
+└── Makefile                       # Zero-dependency C11 + SPIR-V build
 ```
 
 ---
 
 ## 🔬 Honest Engineering Notes
 
-- **Why `RADV_PERFTEST=aco`?** Mesa's ACO compiler produces tightly scheduled Wave64 GCN 1.2 code for the 8 KB LDS raytracer and `subgroupBallot` paths without spilling registers.
-- **Stochasticity across runs:** Because neurogenesis and blind chemotaxis depend on atomic race order across 64 concurrent Wave64 workgroups, exact cluster counts vary slightly between runs of the same seed while macro-behavior (collision suppression, 3D altitude mastery, post-stroke regeneration) stays consistent across blind seeds.
-- **Zero cherry-picked physics:** Every reported metric (`Goals`, `Cols`, `DynAst`, `AvgReward`) is measured under strict **Frozen Eval** (`lr = 0`, `eps = 0`, `PoolA` backed up and restored) across 4 corner starts at opposite altitudes (`Z = ±2.8..±3.2`).
+- **Why `RADV_PERFTEST=aco`?** Mesa's ACO compiler generates tightly scheduled GCN 1.2 code for the Dense 1D LDS neocortex (`neocortex_step_dense.comp`) and `subgroupBallot` paths without spilling VGPRs. All `v7+` / `v8.5.1` shaders are strictly subgroup-agnostic (`SG_HITS = 0`), avoiding `Wave64` hardcodes.
+- **Why was the centralized Collective Mind removed in `v8.5.1`?** Early `v8.2.x` experiments revealed that a shared VRAM collective hub created shortcut "telepathy" (false-positive emergence). Stripping it out completely (`v8.5.1 PURE CULTURE`) forces all cultural coordination to pass strictly through rock stigmergy, local acoustic `Codebook` signaling, Tit-for-Tat bonds, and `Memorials`.
+- **Zero-wipe binary compatibility:** `EcoWorldState` preserves its exact `38,592 B` layout (`reserved_legacy[29872]`) so existing `eco_world.bin` saves and opened `v1`/`v2` cavern bricks load byte-exact across upgrades without resetting the colony's excavated world.
+- **Zero cherry-picked evals:** All benchmark scores (`Heists`, `Goals`, `Cols`, `Viability`) are measured under strict **Frozen Eval** (`lr = 0`, `eps = 0`) across 4 unseen/corner episodes, and every `eco3d` run checks `PURITY_HITS = 0` and `SG_HITS = 0` before launching.
 
+---
 
 ## 📜 License
 
